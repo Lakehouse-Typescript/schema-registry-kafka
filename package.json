@@ -1,0 +1,79 @@
+{
+  "name": "schema-registry-kafka",
+  "version": "0.1.0",
+  "description": "A Kafka backed schema registry and Confluent compatible serializers for TypeScript.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/schema-registry-kafka.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/schema-registry-kafka#readme",
+  "keywords": [
+    "kafka",
+    "schema-registry",
+    "avro",
+    "protobuf",
+    "json-schema",
+    "confluent",
+    "typescript"
+  ],
+  "files": [
+    "dist/",
+    "docs/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./serde": {
+      "types": "./dist/serde.d.ts",
+      "default": "./dist/serde.js"
+    }
+  },
+  "bin": {
+    "schema-registry-kafka": "./dist/schema-registry/bin/schema-registry.js"
+  },
+  "scripts": {
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test --test-concurrency=4 \"test/**/*.test.mjs\"",
+    "coverage": "npm run build && c8 --all --src=dist --include=\"dist/**/*.js\" --reporter=text --reporter=lcov node --test --test-concurrency=4 \"test/**/*.test.mjs\"",
+    "test:package": "npm run build && node scripts/verify-package-install.mjs",
+    "test:confluent-java": "npm run build && node --test test/compat/confluent-schema-registry.integration.mjs",
+    "test:confluent-python": "npm run build && node --test test/compat/confluent-python.integration.mjs",
+    "start": "node dist/schema-registry/bin/schema-registry.js",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "ajv": ">=8.20.0",
+    "ajv-draft-04": ">=1.0.0",
+    "ajv-formats": ">=3.0.1",
+    "avro-type": ">=0.1.0",
+    "buffers-protocol": ">=0.1.0",
+    "kafka-platform": ">=0.5.0"
+  },
+  "devDependencies": {
+    "@types/node": ">=22.20.0",
+    "c8": ">=12.0.0",
+    "typescript": ">=5.9.3"
+  },
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/schema-registry-kafka/issues"
+  }
+}
