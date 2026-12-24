@@ -26,7 +26,9 @@ async function createRegistry(t) {
       }),
     });
     const text = await response.text();
-    return { status: response.status, body: text ? JSON.parse(text) : undefined };
+    const raw = response.ok && (method === 'GET' && path.split('?')[0].endsWith('/schema') ||
+      method === 'DELETE' && path.startsWith('/config'));
+    return { status: response.status, body: raw ? text : text ? JSON.parse(text) : undefined };
   };
 }
 

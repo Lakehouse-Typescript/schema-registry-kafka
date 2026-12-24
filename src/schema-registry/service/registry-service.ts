@@ -1,3 +1,4 @@
+import { ownEntry, setOwnEntry } from '../domain/dictionary.js';
 import { randomUUID } from 'node:crypto';
 import {
   configNotFound,
@@ -49,7 +50,7 @@ import { mergeMetadata, normalizeMetadata } from '../schema/metadata.js';
 import { ProtobufSchemaProvider } from '../schema/protobuf.js';
 import type { ParsedSchema, ResolvedSchemaReference, SchemaProvider } from '../schema/provider.js';
 import { mergeRuleSets, normalizeRuleSet, validateRuleSet } from '../schema/rules.js';
-import type { RegistryStore } from '../storage/store.js';
+import { readRegistry, type RegistryStore } from '../storage/store.js';
 import {
   assertStrongAssociationReferences,
   assertUniqueAssociationSubjects,
@@ -269,7 +270,7 @@ export class SchemaRegistryService {
     const schemaType = asSchemaType(request.schemaType);
     const provider = this.provider(schemaType);
     const requestedReferences = this.validateReferences(request.references ?? []);
-    return this.store.read((state) => {
+    return readRegistry(this.store, (state) => {
       const config = effectiveConfigInScope(state, subject);
       const resolvedReferences = this.resolveReferences(state as RegistryState, requestedReferences, contextForSubject(subject));
       const references = resolvedReferences.map(({ name, subject: refSubject, version }) => ({ name, subject: refSubject, version }));
@@ -305,7 +306,7 @@ export class SchemaRegistryService {
       );
       validateRuleSet(combinedRuleSet);
       const ruleSet = normalizeRuleSet(combinedRuleSet);
-      const history = state.subjects[subject] ?? [];
+      const history = ownEntry(state.subjects, subject) ?? [];
       const versions = options.includeDeleted ? history : liveVersions(state, subject);
       if (versions.length === 0) {throw subjectNotFound(subject);}
       const candidate = { canonical: parsed.canonical, schemaType, references, metadata, ruleSet };
@@ -370,7 +371,7 @@ export class SchemaRegistryService {
     associationTypes?: readonly string[];
     lifecycle?: AssociationLifecycle;
   } = {}): Promise<Association[]> {
-    return this.store.read((state) => state.associations.filter((association) =>
+    return readRegistry(this.store, (state) => state.associations.filter((association) =>
       association.subject === subject &&
       association.resourceType === (options.resourceType || 'topic') &&
       (!options.associationTypes?.length || options.associationTypes.includes(association.associationType)) &&
@@ -383,7 +384,7 @@ export class SchemaRegistryService {
     associationTypes?: readonly string[];
     lifecycle?: AssociationLifecycle;
   } = {}): Promise<Association[]> {
-    return this.store.read((state) => state.associations.filter((association) =>
+    return readRegistry(this.store, (state) => state.associations.filter((association) =>
       association.resourceId === resourceId &&
       association.resourceType === (options.resourceType || 'topic') &&
       (!options.associationTypes?.length || options.associationTypes.includes(association.associationType)) &&
@@ -396,7 +397,7 @@ export class SchemaRegistryService {
     associationTypes?: readonly string[];
     lifecycle?: AssociationLifecycle;
   } = {}): Promise<Association[]> {
-    return this.store.read((state) => state.associations.filter((association) =>
+    return readRegistry(this.store, (state) => state.associations.filter((association) =>
       (resourceName === '*' || association.resourceName === resourceName) &&
       association.resourceNamespace === resourceNamespace &&
       association.resourceType === (options.resourceType || 'topic') &&
@@ -475,7 +476,7 @@ export class SchemaRegistryService {
   } = {}): Promise<number> {
     const resourceType = options.resourceType || 'topic';
     if (resourceType !== 'topic') {throw associationError('resourceType', "must be 'topic'");}
-    const { matches, modes } = await this.store.read((state) => {
+    const { matches, modes } = await readRegistry(this.store, (state) => {
       const matches = state.associations.filter((association) =>
         association.resourceId === resourceId &&
         association.resourceType === resourceType &&
@@ -533,7 +534,7 @@ export class SchemaRegistryService {
     if (!Array.isArray(request.associations) || request.associations.length === 0) {
       throw associationError('associations', 'cannot be null or empty');
     }
-    const allAssociations = await this.store.read((state) => state.associations);
+    const allAssociations = await readRegistry(this.store, (state) => state.associations);
     const existing = allAssociations.filter((association) =>
       association.resourceId === resourceId && association.resourceType === resourceType);
     const normalized = normalizeAssociations(request.associations, {
@@ -542,7 +543,7 @@ export class SchemaRegistryService {
     });
 
     assertUniqueAssociationSubjects(normalized, allAssociations, resourceId);
-    await this.store.read((state) => assertStrongAssociationReferences(state, normalized));
+    await readRegistry(this.store, (state) => assertStrongAssociationReferences(state, normalized));
 
     const registeredSchemas = new Map<string, SchemaVersionResponse>();
     for (const entry of normalized) {
@@ -626,17 +627,17 @@ export class SchemaRegistryService {
   }
 
   async listSubjects(includeDeleted = false, context?: string, options: { deletedOnly?: boolean; subjectPrefix?: string } = {}): Promise<string[]> {
-    return this.store.read((state) => Object.keys(state.subjects).filter((subject) => {
+    return readRegistry(this.store, (state) => Object.keys(state.subjects).filter((subject) => {
       if (context !== undefined && contextForSubject(subject) !== normalizeContextName(context)) {return false;}
       if (options.subjectPrefix !== undefined && !subject.startsWith(options.subjectPrefix)) {return false;}
-      const versions = state.subjects[subject] ?? [];
+      const versions = ownEntry(state.subjects, subject) ?? [];
       if (options.deletedOnly) {return versions.length > 0 && versions.every((version) => version.deleted);}
       return includeDeleted ? versions.length > 0 : versions.some((version) => !version.deleted);
     }).sort());
   }
 
   async listContexts(contextPrefix?: string): Promise<string[]> {
-    return this.store.read((state) => [...new Set(Object.keys(state.contexts)
+    return readRegistry(this.store, (state) => [...new Set(Object.keys(state.contexts)
       .filter((context) => state.contexts[context])
       .map(displayContextName))]
       .filter((context) => contextPrefix === undefined || context.startsWith(contextPrefix))
@@ -664,8 +665,8 @@ export class SchemaRegistryService {
   }
 
   async listVersions(subject: string, options: RegistryVersionOptions = {}): Promise<number[]> {
-    return this.store.read((state) => {
-      const versions = state.subjects[subject];
+    return readRegistry(this.store, (state) => {
+      const versions = ownEntry(state.subjects, subject);
       if (!versions || versions.length === 0) {throw subjectNotFound(subject);}
       return versions
         .filter((version) => options.deletedAsNegative || options.deletedOnly
@@ -676,8 +677,8 @@ export class SchemaRegistryService {
   }
 
   async getVersion(subject: string, version: number | string, options: RegistryVersionOptions = {}): Promise<SchemaVersionResponse> {
-    return this.store.read((state) => {
-      const history = state.subjects[subject];
+    return readRegistry(this.store, (state) => {
+      const history = ownEntry(state.subjects, subject);
       if (!history || history.length === 0) {throw subjectNotFound(subject);}
       const number = versionNumber(version);
       const candidates = options.includeDeleted ? history : history.filter((entry) => !entry.deleted);
@@ -699,8 +700,8 @@ export class SchemaRegistryService {
 
   async getLatestWithMetadata(subject: string, metadata: Readonly<Record<string, string>> = {},
     includeDeleted = false, format?: string): Promise<SchemaVersionResponse> {
-    return this.store.read((state) => {
-      const history = state.subjects[subject];
+    return readRegistry(this.store, (state) => {
+      const history = ownEntry(state.subjects, subject);
       if (!history || history.length === 0) {throw subjectNotFound(subject);}
       const matching = [...history].reverse().find((version) => {
         if (version.deleted && !includeDeleted) {return false;}
@@ -716,16 +717,13 @@ export class SchemaRegistryService {
   }
 
   async getSchema(id: number, subject?: string, options: RegistrySchemaLookupOptions = {}): Promise<RegistrySchema> {
-    return this.store.read((state) => {
+    return readRegistry(this.store, (state) => {
       const context = subject === undefined ? '.' : contextForSubject(subject);
       const schema = state.schemas[schemaStoreKey(context, id)];
       if (!schema) {throw schemaNotFound();}
       const subjectVersion = subject === undefined
         ? undefined
-        : liveVersions(state as RegistryState, subject).filter((version) => version.id === id).at(-1);
-      if (subject !== undefined && !subjectVersion) {
-        throw schemaNotFound();
-      }
+        : ownEntry(state.subjects, subject)?.filter((version) => version.id === id).at(-1);
       const withTags = this.schemaWithTags(state as RegistryState, schema);
       const schemaTags = this.filterSchemaTags(withTags.schemaTags, options.findTags);
       const result = {
@@ -741,7 +739,7 @@ export class SchemaRegistryService {
   }
 
   async getSchemaByGuid(guid: string, options: Pick<RegistrySchemaLookupOptions, 'format'> = {}): Promise<RegistrySchema> {
-    return this.store.read((state) => {
+    return readRegistry(this.store, (state) => {
       const schema = Object.values(state.schemas).find((entry) => entry.guid === guid);
       if (!schema) {throw schemaNotFound();}
       const withTags = this.schemaWithTags(state as RegistryState, schema);
@@ -750,7 +748,7 @@ export class SchemaRegistryService {
   }
 
   async getIdsByGuid(guid: string): Promise<Array<{ context: string; id: number }>> {
-    return this.store.read((state) => {
+    return readRegistry(this.store, (state) => {
       const matches = Object.values(state.schemas).filter((entry) => entry.guid === guid);
       if (matches.length === 0) {throw schemaNotFound();}
       return matches.map(({ context, id }) => ({ context: displayContextName(context), id }))
@@ -764,7 +762,7 @@ export class SchemaRegistryService {
   }
 
   async getVersionsById(id: number, includeDeleted = false, subject?: string): Promise<Array<{ subject: string; version: number }>> {
-    return this.store.read((state) => {
+    return readRegistry(this.store, (state) => {
       const context = subject === undefined ? '.' : contextForSubject(subject);
       if (!state.schemas[schemaStoreKey(context, id)]) {throw schemaNotFound();}
       const result: Array<{ subject: string; version: number }> = [];
@@ -785,7 +783,7 @@ export class SchemaRegistryService {
     const target = await this.getVersion(subject, version, {
       includeDeleted: latest ? includeDeleted : true,
     });
-    return this.store.read((state) => {
+    return readRegistry(this.store, (state) => {
       const ids = new Set<number>();
       for (const schema of Object.values(state.schemas)) {
         if (schema.references.some((reference) =>
@@ -802,7 +800,7 @@ export class SchemaRegistryService {
 
   async deleteSubject(subject: string, options: DeleteSubjectOptions = {}): Promise<number[]> {
     return this.store.transact((state) => {
-      const history = state.subjects[subject];
+      const history = ownEntry(state.subjects, subject);
       if (!history || history.length === 0) {throw subjectNotFound(subject);}
       const associations = state.associations.filter((association) => association.subject === subject);
       const frozenAssociation = associations.find((association) => association.frozen);
@@ -813,7 +811,7 @@ export class SchemaRegistryService {
       if (!options.permanent) {
         const removed = history.filter((version) => !version.deleted).map((version) => version.version);
         for (const version of history) {version.deleted = true;}
-        state.deletedSubjects[subject] = true;
+        setOwnEntry(state.deletedSubjects, subject, true);
         if (options.cascadeLifecycle || associations.length > 0) {
           state.associations = state.associations.filter((association) => association.subject !== subject);
         }
@@ -835,7 +833,7 @@ export class SchemaRegistryService {
 
   async deleteVersion(subject: string, version: number | string, options: DeleteVersionOptions = {}): Promise<number> {
     return this.store.transact((state) => {
-      const history = state.subjects[subject];
+      const history = ownEntry(state.subjects, subject);
       if (!history || history.length === 0) {throw subjectNotFound(subject);}
       const number = versionNumber(version);
       if (number === undefined && options.permanent) {
@@ -848,7 +846,7 @@ export class SchemaRegistryService {
       this.assertNoReferences(state, subject, [selected]);
       if (!options.permanent) {
         selected.deleted = true;
-        if (!history.some((entry) => !entry.deleted)) {state.deletedSubjects[subject] = true;}
+        if (!history.some((entry) => !entry.deleted)) {setOwnEntry(state.deletedSubjects, subject, true);}
         return selected.version;
       }
       history.splice(history.indexOf(selected), 1);
@@ -862,7 +860,7 @@ export class SchemaRegistryService {
     const schemaType = asSchemaType(request.schemaType);
     const provider = this.provider(schemaType);
     const references = this.validateReferences(request.references ?? []);
-    return this.store.read((state) => {
+    return readRegistry(this.store, (state) => {
       const config = effectiveConfigInScope(state, subject);
       const parsed = parseSchemaSource(provider, request.schema,
         options.normalize ?? config.normalize ?? false,
@@ -872,7 +870,7 @@ export class SchemaRegistryService {
         mergeMetadata(config.defaultMetadata, request.metadata),
         config.overrideMetadata,
       );
-      const history = state.subjects[subject] ?? [];
+      const history = ownEntry(state.subjects, subject) ?? [];
       let versions = versionsToCheck(config.compatibilityLevel, history);
       if (options.version !== undefined) {
         const selectedNumber = versionNumber(options.version);
@@ -889,7 +887,7 @@ export class SchemaRegistryService {
   }
 
   async getConfig(subject?: string, options: GetConfigOptions = {}): Promise<RegistryConfig> {
-    return this.store.read((state) => {
+    return readRegistry(this.store, (state) => {
       return options.defaultToGlobal
         ? effectiveConfigInScope(state, subject)
         : exactConfigInScope(state, subject);
@@ -935,8 +933,8 @@ export class SchemaRegistryService {
         state.globalConfigExplicit = true;
         return state.globalConfig;
       }
-      state.subjectConfigs[scopeSubject] = { ...state.subjectConfigs[scopeSubject], ...update };
-      return { compatibilityLevel: defaultCompatibilityLevel, ...state.subjectConfigs[scopeSubject] };
+      setOwnEntry(state.subjectConfigs, scopeSubject, { ...ownEntry(state.subjectConfigs, scopeSubject), ...update });
+      return { compatibilityLevel: defaultCompatibilityLevel, ...ownEntry(state.subjectConfigs, scopeSubject) };
     });
   }
 
@@ -949,17 +947,18 @@ export class SchemaRegistryService {
         state.globalConfigExplicit = false;
         return previous;
       }
-      if (!state.subjectConfigs[scopeSubject]) {throw configNotFound(subject);}
-      const previous = state.subjectConfigs[scopeSubject].compatibilityLevel ?? defaultCompatibilityLevel;
+      const config = ownEntry(state.subjectConfigs, scopeSubject);
+      if (!config) {throw configNotFound(subject);}
+      const previous = config.compatibilityLevel ?? defaultCompatibilityLevel;
       delete state.subjectConfigs[scopeSubject];
       return previous;
     });
   }
 
   async getMode(subject?: string, defaultToGlobal = false): Promise<RegistryMode> {
-    return this.store.read((state) => {
+    return readRegistry(this.store, (state) => {
       if (subject === undefined) {return state.globalMode;}
-      const mode = state.subjectModes[subject];
+      const mode = ownEntry(state.subjectModes, subject);
       if (mode) {return mode;}
       const context = contextForSubject(subject);
       const contextMode = state.contextModes[context];
@@ -1000,7 +999,7 @@ export class SchemaRegistryService {
           throw new SchemaRegistryError(422, 42205, 'Cannot import since found existing subjects');
         }
         for (const name of matchingSubjects) {
-          const history = state.subjects[name] ?? [];
+          const history = ownEntry(state.subjects, name) ?? [];
           this.assertNoReferences(state, name, history);
           if (history.length > 0) {delete state.subjects[name];}
           delete state.deletedSubjects[name];
@@ -1013,7 +1012,7 @@ export class SchemaRegistryService {
         state.contextModes[context] = validMode;
         state.contexts[context] = true;
       }
-      else {state.subjectModes[subject] = validMode;}
+      else {setOwnEntry(state.subjectModes, subject, validMode);}
       return validMode;
     });
   }
@@ -1044,7 +1043,7 @@ export class SchemaRegistryService {
         if (previous === undefined && !recursive) {throw modeNotFound(subject);}
         return previous;
       }
-      const previous = state.subjectModes[subject];
+      const previous = ownEntry(state.subjectModes, subject);
       if (previous === undefined) {throw modeNotFound(subject);}
       delete state.subjectModes[subject];
       return previous;
@@ -1063,7 +1062,7 @@ export class SchemaRegistryService {
     associationTypes?: readonly string[];
     lifecycles?: readonly ('NONE' | AssociationLifecycle)[];
   } = {}): Promise<SchemaVersionResponse[]> {
-    return this.store.read((state) => {
+    return readRegistry(this.store, (state) => {
       const aliasesBySubject = new Map<string, string[]>();
       if (options.aliases && options.subject === undefined) {
         for (const [aliasSubject, config] of Object.entries(state.subjectConfigs)) {
@@ -1082,7 +1081,7 @@ export class SchemaRegistryService {
       ])];
       const result: SchemaVersionResponse[] = [];
       for (const subject of subjects.sort()) {
-        const versions = state.subjects[subject] ?? [];
+        const versions = ownEntry(state.subjects, subject) ?? [];
         const current = options.latestOnly
           ? [versions.filter((version) => options.deletedOnly ? version.deleted : options.includeDeleted || !version.deleted)
             .at(-1)].filter((x): x is SubjectVersion => x !== undefined)
@@ -1252,7 +1251,7 @@ export class SchemaRegistryService {
   }
 
   private modeForSubject(state: RegistryState, subject: string): RegistryMode {
-    return state.subjectModes[subject] ?? state.contextModes[contextForSubject(subject)] ?? state.globalMode;
+    return ownEntry(state.subjectModes, subject) ?? state.contextModes[contextForSubject(subject)] ?? state.globalMode;
   }
 
   private validateSubject(subject: string): void {
@@ -1291,10 +1290,11 @@ export class SchemaRegistryService {
   }
 
   private resolveReferences(state: RegistryState, references: readonly SchemaReference[], parentContext = '.',
-    ancestors = new Set<string>(), includeDeleted = true): ResolvedSchemaReference[] {
+    ancestors = new Set<string>(), includeDeleted = true,
+    resolved = new Map<string, ResolvedSchemaReference[]>()): ResolvedSchemaReference[] {
     return references.map((reference) => {
       const referencedSubject = qualifySubjectWithContext(parentContext, reference.subject);
-      const versions = state.subjects[referencedSubject] ?? [];
+      const versions = ownEntry(state.subjects, referencedSubject) ?? [];
       const target = reference.version === -1
         ? versions.filter((version) => !version.deleted).at(-1)
         : versions.find((version) => version.version === reference.version && (includeDeleted || !version.deleted));
@@ -1305,13 +1305,18 @@ export class SchemaRegistryService {
         `Reference '${reference.name}' points to missing schema id ${target.id}`);}
       const key = `${target.context}\0${target.id}`;
       if (ancestors.has(key)) {throw invalidSchema(`Cyclic schema reference '${reference.name}'`);}
-      const nextAncestors = new Set(ancestors).add(key);
+      let children = resolved.get(key);
+      if (!children) {
+        const nextAncestors = new Set(ancestors).add(key);
+        children = this.resolveReferences(state, schema.references, schema.context, nextAncestors, includeDeleted, resolved);
+        resolved.set(key, children);
+      }
       return {
         ...reference,
         version: target.version,
         schemaType: schema.schemaType,
         schema: schema.schema,
-        references: this.resolveReferences(state, schema.references, schema.context, nextAncestors, includeDeleted),
+        references: children,
       };
     });
   }

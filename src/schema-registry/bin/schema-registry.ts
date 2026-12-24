@@ -86,11 +86,17 @@ const readConsistency = process.env.SCHEMA_REGISTRY_KAFKA_READ_CONSISTENCY ?? 'c
 if (readConsistency !== 'committed' && readConsistency !== 'local') {
   throw new Error('SCHEMA_REGISTRY_KAFKA_READ_CONSISTENCY must be committed or local');
 }
+const replayPolicy = process.env.SCHEMA_REGISTRY_KAFKA_REPLAY_POLICY ?? 'skip-invalid';
+if (replayPolicy !== 'skip-invalid' && replayPolicy !== 'strict') {
+  throw new Error('SCHEMA_REGISTRY_KAFKA_REPLAY_POLICY must be skip-invalid or strict');
+}
 const store = cli.storage === 'memory'
   ? new InMemoryRegistryStore()
   : await KafkaRegistryStore.connect({
       brokers,
+      bootstrapRetry: { maxAttempts: Number(process.env.SCHEMA_REGISTRY_KAFKA_BOOTSTRAP_ATTEMPTS ?? 1) },
       readConsistency,
+      replayPolicy,
       ...(clientId === undefined ? {} : { clientId }),
       ...(cli.topic
         ? { topic: cli.topic }

@@ -65,7 +65,7 @@ test('a legacy snapshot migrates schemas, contexts, configuration and associatio
     { key: 'registry-state', value: JSON.stringify(legacy) },
   ] });
   await client.send({ topic: 'invalid', messages: [{ key: 'registry-state', value: '{"nextSchemaId":0}' }] });
-  const options = { brokers, topic: 'schemas', legacyTopic: 'legacy', readConsistency: 'local', startupTimeoutMs: 20_000 };
+  const options = { brokers, replicationFactor: 1, topic: 'schemas', legacyTopic: 'legacy', readConsistency: 'local', startupTimeoutMs: 20_000 };
   migrated = await KafkaRegistryStore.connect(options);
   const restored = new SchemaRegistryService({ store: migrated });
   assert.equal((await restored.getVersion('orders', 'latest')).id, first.id);

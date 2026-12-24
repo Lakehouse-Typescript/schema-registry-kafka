@@ -29,7 +29,7 @@ test('Kafka-backed registries coordinate writes and recover their schemas after 
     await Promise.all(services.map((service) => service.close().catch(() => undefined)));
     await broker.close();
   });
-  const options = { brokers: broker.brokers, startupTimeoutMs: 30_000 };
+  const options = { brokers: broker.brokers, replicationFactor: 1, startupTimeoutMs: 30_000 };
   const open = async () => {
     const store = await KafkaRegistryStore.connect(options);
     stores.push(store);

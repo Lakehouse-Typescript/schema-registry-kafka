@@ -122,7 +122,7 @@ test('well-known Protobuf types map to logical scalars and nested declarations',
   assert.equal(tree.children[13].kind, 'ARRAY<SCALAR>');
 });
 
-test('Protobuf compatibility reports changed wire types, required fields and reserved numbers', () => {
+test('Protobuf compatibility reports changed scalar kinds, labels and required fields', () => {
   const writer = provider.parse(proto(`package p; message A {
     optional string id = 1; required int32 count = 2; reserved 8 to 10;
     oneof choice { string name = 3; }
@@ -137,7 +137,7 @@ test('Protobuf compatibility reports changed wire types, required fields and res
   }`, 'proto2'));
   const result = provider.checkCompatibility(writer, reader);
   assert.equal(result.isCompatible, false);
-  for (const text of ['wire type', 'requiredness', 'oneof membership', 'new required field', 'reserved', 'enum number']) {
+  for (const text of ['changes type', 'label changes', 'required field 8 was added']) {
     assert.ok(result.messages.some((message) => message.includes(text)), text);
   }
   assert.equal(provider.checkCompatibility(writer, writer).isCompatible, true);
@@ -249,13 +249,17 @@ test('Protobuf field metadata preserves Connect and Flink logical types', () => 
   ]);
 });
 
-test('Protobuf compatibility reports renumbered fields and reused reserved names', () => {
+test('Protobuf compatibility follows field numbers and allows removed reservations', () => {
   const writer = provider.parse(proto('message Order { string id = 1; reserved 7; reserved "retired"; }'));
   const reader = provider.parse(proto('message Order { string id = 2; string reused = 7; string retired = 8; }'));
   const result = provider.checkCompatibility(writer, reader);
-  assert.equal(result.isCompatible, false);
-  assert.ok(result.messages.some((message) => message.includes("field 'id' changes its field number")));
-  assert.equal(result.messages.filter((message) => message.includes('reserved')).length, 2);
+  assert.equal(result.isCompatible, true);
+  assert.equal(provider.checkCompatibility(writer, provider.parse(proto('message Other {}'))).isCompatible, false);
+  const oneof = provider.parse(proto('message Order { oneof choice { string id = 1; string name = 2; } }'));
+  const removed = provider.parse(proto('message Order { oneof choice { string id = 1; } }'));
+  assert.equal(provider.checkCompatibility(oneof, removed).isCompatible, false);
+  assert.equal(provider.checkCompatibility(provider.parse(proto('message Order { int32 id = 1; string name = 2; }')),
+    provider.parse(proto('message Order { int64 id = 1; bytes name = 2; }'))).isCompatible, true);
 });
 
 test('Protobuf upgrades stored syntax trees and preserves their schema', () => {

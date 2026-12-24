@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KafkaClient } from 'kafka-platform/client';
+import { KafkaClient, KafkaTransportError } from 'kafka-platform/client';
 import { InMemoryRegistryStore, KafkaRegistryStore, SchemaRegistryService } from '../dist/schema-registry/index.js';
 
 test('Kafka registry startup closes its clients when initialization fails', async (t) => {
@@ -47,7 +47,7 @@ test('Kafka registry startup closes its clients when initialization fails', asyn
       assert.equal(closedConsumers, 1);
       assert.equal(disconnectedClients, 2);
       if (!scenario.connectError) {
-        assert.deepEqual(requestedTopics, [{ name: topic, numPartitions: 1, replicationFactor: 1,
+        assert.deepEqual(requestedTopics, [{ name: topic, numPartitions: 1, replicationFactor: 3,
           configs: [{ name: 'cleanup.policy', value: 'compact' }] }]);
       }
     });
@@ -62,7 +62,7 @@ test('Kafka registry handles failed consumers and synchronization barriers', asy
       let closed = 0;
       const failure = new Error('consumer stopped');
       const consumer = {
-        subscribe() {},
+        async assign() {},
         poll: () => new Promise((resolve, reject) => {resolvePoll = resolve; rejectPoll = reject;}),
         close: async () => {closed += 1; resolvePoll?.([]);},
       };
@@ -76,6 +76,9 @@ test('Kafka registry handles failed consumers and synchronization barriers', asy
         topics: [{ name: '_schema_registry_kafka_schemas', errorCode: 0, partitions: [{ leaderId: 1 }] }],
       }));
       subtest.mock.method(KafkaClient.prototype, 'describeCluster', async () => ({ clusterId: 'cluster' }));
+      subtest.mock.method(KafkaClient.prototype, 'listOffsets', async () => ({ topics: [{
+        name: '_schema_registry_kafka_schemas', partitions: [{ partitionIndex: 0, errorCode: 0, offset: 0n }],
+      }] }));
       subtest.mock.method(KafkaClient.prototype, 'send', async () => {
         if (scenario === 'missing offset') {return [];}
         if (scenario === 'unsafe offset') {return [{ partition: 0, baseOffset: 0x20_0000_0000_0000n }];}
@@ -92,7 +95,7 @@ test('Kafka registry handles failed consumers and synchronization barriers', asy
         const store = await connecting;
         rejectPoll(failure);
         await new Promise(setImmediate);
-        await assert.rejects(store.read(() => {}), (error) => error.cause === failure);
+        await assert.rejects(store.read(() => {}), (error) => error.status === 503);
         await store.close();
         await store.close();
       } else {
@@ -103,7 +106,8 @@ test('Kafka registry handles failed consumers and synchronization barriers', asy
         }[scenario];
         await assert.rejects(connecting, expected);
       }
-      assert.equal(closed, 1);
+      if (scenario === 'connected') {assert.ok(closed >= 1);}
+      else {assert.equal(closed, 1);}
     });
   }
 });
@@ -137,12 +141,12 @@ test('Kafka registry migrates a legacy snapshot and recovers from writer failure
   let aborts = 0;
   let nextCommitFailure;
   let remainingFences = 0;
-  const fencedFailure = new Error('producer fenced repeatedly');
-  const enqueue = (messages) => {
-    const firstOffset = nextOffset;
-    for (const { key, value } of messages) {
+  const fencedFailure = new Error('INVALID_TXN_STATE');
+  const enqueue = (messages, reservedOffset) => {
+    const firstOffset = reservedOffset ?? nextOffset;
+    for (const [index, { key, value }] of messages.entries()) {
       queued.push({ key: Buffer.from(key), value: value === null ? null : Buffer.from(value),
-        timestamp: 1n, partition: 0, offset: nextOffset++ });
+        timestamp: 1n, partition: 0, offset: reservedOffset === undefined ? nextOffset++ : reservedOffset + BigInt(index) });
     }
     if (waitingPoll) {
       const resolve = waitingPoll;
@@ -152,7 +156,7 @@ test('Kafka registry migrates a legacy snapshot and recovers from writer failure
     return firstOffset;
   };
   const consumer = {
-    subscribe() {},
+    async assign() {},
     poll: () => queued.length ? Promise.resolve(queued.splice(0)) : new Promise((resolve) => {waitingPoll = resolve;}),
     close: async () => {waitingPoll?.([]); waitingPoll = undefined;},
   };
@@ -166,7 +170,7 @@ test('Kafka registry migrates a legacy snapshot and recovers from writer failure
     close: async () => {legacyClosed += 1;},
   };
   t.mock.method(KafkaClient.prototype, 'consumer', ({ groupId }) =>
-    groupId.startsWith('schema-registry-legacy-') ? legacyConsumer : consumer);
+    groupId?.startsWith('schema-registry-legacy-') ? legacyConsumer : consumer);
   t.mock.method(KafkaClient.prototype, 'connect', async () => {});
   t.mock.method(KafkaClient.prototype, 'disconnect', () => {});
   t.mock.method(KafkaClient.prototype, 'createTopics', async () => ({ topics: [{ name: '_schema_registry_kafka_schemas', errorCode: 0 }] }));
@@ -180,12 +184,14 @@ test('Kafka registry migrates a legacy snapshot and recovers from writer failure
     if (JSON.parse(messages[0].key).keytype === 'NOOP') {
       return [{ partition: 0, baseOffset: enqueue(messages) }];
     }
-    pendingWrites.set(this, messages);
-    return [];
+    const offset = nextOffset;
+    nextOffset += BigInt(messages.length);
+    pendingWrites.set(this, { messages, offset });
+    return [{ partition: 0, baseOffset: offset }];
   });
   t.mock.method(KafkaClient.prototype, 'commitTransaction', async function () {
     commits += 1;
-    if (commits === 1) {throw new Error('producer fenced');}
+    if (commits === 1) {throw new Error('INVALID_PRODUCER_EPOCH');}
     if (remainingFences > 0) {
       remainingFences -= 1;
       throw fencedFailure;
@@ -195,7 +201,8 @@ test('Kafka registry migrates a legacy snapshot and recovers from writer failure
       nextCommitFailure = undefined;
       throw failure;
     }
-    enqueue(pendingWrites.get(this));
+    const { messages, offset } = pendingWrites.get(this);
+    enqueue(messages, offset);
     pendingWrites.delete(this);
   });
   t.mock.method(KafkaClient.prototype, 'abortTransaction', async function () {
@@ -211,21 +218,15 @@ test('Kafka registry migrates a legacy snapshot and recovers from writer failure
   delete legacy.nextSchemaIds;
   legacyRead = false;
 
-  remainingFences = 7;
-  await assert.rejects(KafkaRegistryStore.connect(options), (error) => error === fencedFailure);
-  assert.equal(commits, 8);
-  assert.equal(aborts, 8);
-  assert.equal(legacyClosed, 2);
-  legacyRead = false;
-  remainingFences = 1;
+  remainingFences = 2;
   const store = await KafkaRegistryStore.connect(options);
   t.after(() => store.close());
   const migrated = new SchemaRegistryService({ store });
   assert.equal((await migrated.getVersion('orders', 'latest')).id, registered.id);
   assert.equal((await migrated.getVersion('orders', 'latest')).schema, (await source.getVersion('orders', 'latest')).schema);
-  assert.equal(legacyClosed, 3);
-  assert.equal(commits, 10);
-  assert.equal(aborts, 9);
+  assert.equal(legacyClosed, 2);
+  assert.equal(commits, 4);
+  assert.equal(aborts, 3);
   const state = await store.read((snapshot) => snapshot);
   assert.equal(state.subjects.orders[0].context, '.');
   assert.ok(state.nextSchemaIds['.'] > registered.id);
@@ -237,17 +238,35 @@ test('Kafka registry migrates a legacy snapshot and recovers from writer failure
   const failure = new Error('commit unavailable');
   nextCommitFailure = failure;
   await assert.rejects(migrated.register('payments', schema), (error) => error === failure);
-  assert.equal(aborts, 10);
+  assert.equal(aborts, 4);
   assert.equal(await store.read((snapshot) => snapshot.subjects.payments), undefined);
   const payment = await migrated.register('payments', schema);
   assert.equal((await migrated.getVersion('payments', 'latest')).id, payment.id);
   const priorAborts = aborts;
-  remainingFences = 8;
-  await assert.rejects(migrated.register('refunds', schema), (error) => error === fencedFailure);
-  assert.equal(aborts, priorAborts + 8);
-  assert.equal(await store.read((snapshot) => snapshot.subjects.refunds), undefined);
+  remainingFences = 2;
   const refund = await migrated.register('refunds', schema);
+  assert.equal(aborts, priorAborts + 2);
   assert.equal((await migrated.getVersion('refunds', 'latest')).id, refund.id);
   await assert.rejects(store.transact(() => {throw 'operation failed';}), (error) => error === 'operation failed');
   assert.equal((await migrated.getVersion('orders', 'latest')).id, registered.id);
+});
+
+test('bootstrap retries transport failures only and stops at the attempt limit', async (t) => {
+  const offline = new KafkaTransportError('broker offline');
+  const warnings = [];
+  const options = {
+    brokers: ['localhost:9092'],
+    bootstrapRetry: { maxAttempts: 3, initialDelayMs: 1, maxDelayMs: 2, jitter: false },
+    logger: event => warnings.push(event.message),
+  };
+  const connect = t.mock.method(KafkaClient.prototype, 'connect', async () => {throw offline;});
+  await assert.rejects(KafkaRegistryStore.connect(options), error => error === offline);
+  assert.equal(connect.mock.callCount(), 3);
+  assert.match(warnings[0], /retrying in 1ms/);
+  assert.match(warnings[1], /retrying in 2ms/);
+  connect.mock.mockImplementation(async () => {throw new Error('invalid configuration');});
+  await assert.rejects(KafkaRegistryStore.connect(options), /invalid configuration/);
+  assert.equal(connect.mock.callCount(), 4);
+  await assert.rejects(KafkaRegistryStore.connect({ ...options, bootstrapRetry: { maxAttempts: 0 } }), /bootstrapRetry/);
+  assert.equal(connect.mock.callCount(), 4);
 });

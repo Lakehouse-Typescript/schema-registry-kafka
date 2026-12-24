@@ -10,6 +10,7 @@ import {
   type ServerOptions as HttpsServerOptions,
 } from 'node:https';
 import { SchemaRegistryError } from './domain/errors.js';
+import { defaultRegistryLogger, type RegistryLogger } from './diagnostics.js';
 import { compatibilityPolicies } from './domain/types.js';
 import type {
   AssociationBatchGetRequest,
@@ -41,6 +42,7 @@ export interface SchemaRegistryServerOptions {
   authenticator?: SchemaRegistryAuthenticator;
   https?: HttpsServerOptions;
   maxRequestBytes?: number;
+  logger?: RegistryLogger;
 }
 
 export class SchemaRegistryHttpServer {
@@ -49,11 +51,13 @@ export class SchemaRegistryHttpServer {
   private readonly authenticator: SchemaRegistryAuthenticator | undefined;
   private readonly maxRequestBytes: number;
   private readonly protocol: 'http' | 'https';
+  private readonly logger: RegistryLogger;
 
   constructor(options: SchemaRegistryServerOptions) {
     this.service = options.service;
     this.authenticator = options.authenticator;
     this.maxRequestBytes = options.maxRequestBytes ?? 1024 * 1024;
+    this.logger = options.logger ?? defaultRegistryLogger;
     this.protocol = options.https === undefined ? 'http' : 'https';
     const handleRequest = (request: IncomingMessage, response: ServerResponse): void => {
       void this.handle(request, response);
@@ -63,7 +67,7 @@ export class SchemaRegistryHttpServer {
       : createHttpsServer(options.https, handleRequest);
   }
 
-  listen(port = 8081, host = '0.0.0.0'): Promise<void> {
+  listen(port = 8081, host = '127.0.0.1'): Promise<void> {
     return new Promise((resolve, reject) => {
       const onError = (error: Error): void => {
         this.server.off('listening', onListening);
@@ -115,7 +119,10 @@ export class SchemaRegistryHttpServer {
       const result = await this.route(method, path, url.searchParams, body);
       response.statusCode = result.status;
       if (result.status === 204) {response.end();}
-      else {response.end(JSON.stringify(result.body ?? null));}
+      else if (typeof result.body === 'string' &&
+        (method === 'GET' && path.at(-1) === 'schema' || method === 'DELETE' && path[0] === 'config')) {
+        response.end(result.body);
+      } else {response.end(JSON.stringify(result.body ?? null));}
     } catch (error) {
       this.sendError(response, error);
     }
@@ -127,6 +134,13 @@ export class SchemaRegistryHttpServer {
     query: URLSearchParams,
     body: unknown,
   ): Promise<{ status: number; body?: unknown }> {
+    if (method === 'GET' && path.length === 1) {
+      if (path[0] === 'livez') {return { status: 200, body: { live: true } };}
+      if (path[0] === 'readyz') {
+        const ready = this.service.store.isReady?.() ?? true;
+        return { status: ready ? 200 : 503, body: { ready } };
+      }
+    }
     if (path.length === 0 && (method === 'GET' || method === 'POST')) {
       return { status: 200, body: {} };
     }
@@ -407,7 +421,9 @@ export class SchemaRegistryHttpServer {
       }) };
     }
     if (path[0] === 'config' && path.length === 1 && method === 'PUT') {
-      return { status: 200, body: await this.service.putConfig(asConfig(body)) };
+      const config = asConfig(body);
+      await this.service.putConfig(config);
+      return { status: 200, body: configUpdateResponse(config) };
     }
     if (path[0] === 'config' && path.length === 1 && method === 'DELETE') {
       return { status: 200, body: await this.service.deleteConfig() };
@@ -418,7 +434,9 @@ export class SchemaRegistryHttpServer {
       }) };
     }
     if (path[0] === 'config' && path.length === 2 && method === 'PUT') {
-      return { status: 200, body: await this.service.putConfig(asConfig(body), path[1]!) };
+      const config = asConfig(body);
+      await this.service.putConfig(config, path[1]!);
+      return { status: 200, body: configUpdateResponse(config) };
     }
     if (path[0] === 'config' && path.length === 2 && method === 'DELETE') {
       return { status: 200, body: await this.service.deleteConfig(path[1]!) };
@@ -659,6 +677,9 @@ export class SchemaRegistryHttpServer {
   }
 
   private sendError(response: ServerResponse, error: unknown): void {
+    if (!(error instanceof SchemaRegistryError)) {
+      this.logger({ level: 'error', message: 'Unexpected Schema Registry request failure', error });
+    }
     const registryError = error instanceof SchemaRegistryError
       ? error
       : new SchemaRegistryError(500, 50001, 'Error in the backend datastore');
@@ -670,6 +691,11 @@ export class SchemaRegistryHttpServer {
   get scheme(): 'http' | 'https' {
     return this.protocol;
   }
+}
+
+function configUpdateResponse(config: Partial<RegistryConfig>): Record<string, unknown> {
+  const { compatibilityLevel, ...settings } = config;
+  return { ...settings, ...(compatibilityLevel === undefined ? {} : { compatibility: compatibilityLevel }) };
 }
 
 function asObject(value: unknown, label: string): Record<string, unknown> {

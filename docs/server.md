@@ -43,7 +43,7 @@ npm run build
 npx schema-registry-kafka --storage memory
 ```
 
-The command listens on `0.0.0.0:8081` by default. Choose a listener and Kafka
+The command listens on `127.0.0.1:8081` by default. Choose a listener and Kafka
 brokers with the command line or the corresponding environment variables.
 
 ```sh
@@ -108,16 +108,28 @@ requests. The HTTPS listener can be used with either authentication option.
 For Kafka-backed storage, start the server with a Kafka broker available:
 
 ```sh
-npx schema-registry-kafka --bootstrap-servers localhost:9092
+npx schema-registry-kafka --bootstrap-servers localhost:9092 --replication-factor 1
 ```
 
 The default compacted topic is `_schema_registry_kafka_schemas`, using the
 Schema Registry Kafka record format. Set `SCHEMA_REGISTRY_KAFKA_TOPIC` and
 `SCHEMA_REGISTRY_KAFKA_REPLICATION_FACTOR` to customize its name and replication
 factor. The topic uses one partition so registry updates share an ordered log.
+New topics use three replicas by default. The command above configures one
+replica for a single-broker development cluster.
 Registry instances coordinate writes through Kafka transactions. Each writer
 replays committed records before allocating IDs, and retries when another
 instance takes over the transactional writer.
+Instances sharing a topic use the same transactional ID. Set
+`SCHEMA_REGISTRY_KAFKA_TRANSACTIONAL_ID` consistently to override the default.
+If a writer stops during a transaction, the store checks Kafka's stable offset
+and refreshes the writer when the committed stream is stalled.
+The store reconnects and replays the log after a broker interruption. Requests
+receive HTTP 503 while recovery is in progress.
+Invalid records are logged with their partition and offset and skipped by
+default. Set `SCHEMA_REGISTRY_KAFKA_REPLAY_POLICY=strict` to stop replay at the
+first invalid record. The TypeScript store exposes the same setting as
+`replayPolicy` and accepts a `logger` callback for warning and error events.
 Reads wait for the local replica to catch up with committed Kafka records.
 When using `KafkaRegistryStore.connect`, set `readConsistency: 'local'` to
 read directly from the replica cache when brief replication lag is acceptable.
@@ -149,6 +161,9 @@ sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule require
 ssl.truststore.location=/etc/kafka/ca.pem
 ssl.truststore.type=PEM
 ```
+
+Kafka 4.1.1 SASL uses Kafka Platform's post-authentication version negotiation.
+The 0.6.0 source includes this support for the next Kafka Platform release.
 
 ```sh
 SCHEMA_REGISTRY_KAFKA_CONFIG=/etc/kafka/client.properties npx schema-registry-kafka
@@ -204,3 +219,11 @@ npm run test:confluent-python
 ## License
 
 Apache License 2.0. See [LICENSE](../LICENSE).
+
+### Starting alongside Kafka
+
+Set `SCHEMA_REGISTRY_KAFKA_BOOTSTRAP_ATTEMPTS=30` to let the CLI wait for a broker during startup. The default is one attempt. The HTTP listener opens after the registry has synchronized with Kafka.
+
+For the library, pass `bootstrapRetry: { maxAttempts: 30, initialDelayMs: 250, maxDelayMs: 5000, jitter: true }` to `KafkaRegistryStore.connect`. The attempt count includes the initial connection. Transport failures during that connection use exponential backoff with a randomized delay between zero and the current cap. Each connection attempt uses the Kafka client's timeouts. Topic initialization and replay run once after connection.
+
+Use `GET /livez` for HTTP liveness and `GET /readyz` for traffic routing. Both use the server's configured authentication. Readiness reports the local store state (HTTP 503 during Kafka recovery, HTTP 200 when ready). The probes use cached connection state and add zero Kafka records. Custom stores can implement `isReady()` to report their status.

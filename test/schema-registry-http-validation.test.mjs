@@ -15,7 +15,9 @@ async function fixture(t, options = {}) {
       ...(body === undefined ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }),
     });
     const text = await response.text();
-    return { status: response.status, headers: response.headers, body: text ? JSON.parse(text) : undefined };
+    const raw = response.ok && (method === 'GET' && path.split('?')[0].endsWith('/schema') ||
+      method === 'DELETE' && path.startsWith('/config'));
+    return { status: response.status, headers: response.headers, body: raw ? text : text ? JSON.parse(text) : undefined };
   };
 }
 

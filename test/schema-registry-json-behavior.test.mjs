@@ -69,8 +69,8 @@ test('JSON compatibility reports constraints, properties and policy differences'
     assert.equal(result.isCompatible, false);
     assert.ok(result.messages.some((message) => message.includes(fragment)), result.messages.join('\n'));
   }
-  assert.equal(compare({ const: 'a' }, { enum: ['a', 'b'] }).isCompatible, true);
-  assert.equal(compare({ enum: ['a'] }, { const: 'a' }).isCompatible, true);
+  assert.equal(compare({ const: 'a' }, { enum: ['a', 'b'] }).isCompatible, false);
+  assert.equal(compare({ enum: ['a'] }, { const: 'a' }).isCompatible, false);
   assert.equal(compare(false, true).isCompatible, true);
   assert.equal(compare(true, false).isCompatible, false);
 });

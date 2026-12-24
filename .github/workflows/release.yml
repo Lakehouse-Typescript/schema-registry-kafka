@@ -6,10 +6,16 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   publish:
+    needs: checks
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -23,6 +29,4 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: node -e 'if (process.env.RELEASE_TAG !== "v" + require("./package.json").version) process.exit(1)'
       - run: npm ci
-      - run: npm test
-      - run: npm run test:package
       - run: npm publish --access public --provenance

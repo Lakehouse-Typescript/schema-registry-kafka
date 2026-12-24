@@ -189,7 +189,7 @@ export class SchemaRegistryClient {
 
   async getSchemaByVersion(subject: string, version: number | 'latest',
     options: { deleted?: boolean; format?: string } = {}): Promise<string> {
-    return this.request('GET', `/subjects/${segment(subject)}/versions/${segment(String(version))}/schema`, undefined, options);
+    return this.request('GET', `/subjects/${segment(subject)}/versions/${segment(String(version))}/schema`, undefined, options, true);
   }
 
   async getReferencedBy(subject: string, version: number | 'latest', deleted = false,
@@ -225,7 +225,7 @@ export class SchemaRegistryClient {
   }
 
   async getSchemaStringById(id: number, subject?: string, format?: string): Promise<string> {
-    return this.request('GET', `/schemas/ids/${id}/schema`, undefined, { subject, format });
+    return this.request('GET', `/schemas/ids/${id}/schema`, undefined, { subject, format }, true);
   }
 
   async getSubjectsById(id: number, options: SchemaRegistryClientListOptions = {}): Promise<string[]> {
@@ -263,8 +263,14 @@ export class SchemaRegistryClient {
     return this.request('GET', path, undefined, requestOptions);
   }
 
-  async putConfig(config: Partial<RegistryConfig> & { compatibilityLevel?: CompatibilityLevel }, subject?: string): Promise<RegistryConfig> {
-    return this.request('PUT', subject === undefined || subject === '.' ? '/config' : `/config/${segment(subject)}`, config);
+  async putConfig(config: Partial<RegistryConfig>, subject?: string): Promise<Partial<RegistryConfig>> {
+    const { compatibilityLevel, ...settings } = config;
+    const response = await this.request<Partial<RegistryConfig> & { compatibility?: CompatibilityLevel }>(
+      'PUT', subject === undefined || subject === '.' ? '/config' : `/config/${segment(subject)}`,
+      { ...settings, ...(compatibilityLevel === undefined ? {} : { compatibility: compatibilityLevel }) },
+    );
+    const { compatibility, ...result } = response;
+    return { ...result, ...(compatibility === undefined ? {} : { compatibilityLevel: compatibility }) };
   }
 
   async deleteConfig(subject?: string): Promise<CompatibilityLevel> {
@@ -315,7 +321,7 @@ export class SchemaRegistryClient {
   }
 
   private async request<T>(method: string, path: string, body?: unknown,
-    query?: object): Promise<T> {
+    query?: object, raw = false): Promise<T> {
     const url = new URL(`./${path.replace(/^\/+/, '')}`, this.baseUrl);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value === undefined || value === null) {continue;}
@@ -335,6 +341,7 @@ export class SchemaRegistryClient {
     });
     if (response.status === 204) {return undefined as T;}
     const text = await response.text();
+    if (response.ok && raw) {return text as T;}
     let payload: unknown = text;
     if (text) {
       try {

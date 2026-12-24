@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { InMemoryRegistryStore, SchemaRegistryHttpServer, SchemaRegistryService } from '../dist/schema-registry/index.js';
 
-async function registry(t) {
-  const service = new SchemaRegistryService({ store: new InMemoryRegistryStore(), modeMutability: true });
+async function registry(t, store = new InMemoryRegistryStore()) {
+  const service = new SchemaRegistryService({ store, modeMutability: true });
   const server = new SchemaRegistryHttpServer({ service });
   await server.listen(0, '127.0.0.1');
   t.after(async () => { await server.close(); await service.close(); });
@@ -13,7 +13,8 @@ async function registry(t) {
       headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
     }) });
     const text = await response.text();
-    return { status: response.status, body: text ? JSON.parse(text) : undefined };
+    const raw = response.ok && method === 'DELETE' && path.startsWith('/config');
+    return { status: response.status, body: raw ? text : text ? JSON.parse(text) : undefined };
   };
 }
 
@@ -60,7 +61,7 @@ test('HTTP configuration accepts complete metadata and rule options', async (t) 
     defaultMetadata: metadata, overrideMetadata: metadata, defaultRuleSet: ruleSet, overrideRuleSet: ruleSet };
   const result = await request('PUT', '/config/orders', config);
   assert.equal(result.status, 200);
-  assert.equal(result.body.compatibilityLevel, 'FULL');
+  assert.equal(result.body.compatibility, 'FULL');
   assert.equal((await request('GET', '/config/orders?defaultToGlobal=true')).status, 200);
   assert.equal((await request('PUT', '/config/alias', { alias: 'orders' })).status, 200);
   assert.equal((await request('DELETE', '/config/alias')).status, 200);
@@ -105,4 +106,15 @@ test('a strongly associated subject cannot be referenced', async (t) => {
     schema: '"Order"', references: [{ name: 'Order', subject, version: 1 }] });
   assert.equal(reference.status, 422);
   assert.equal(reference.body.error_code, 42205);
+});
+
+test('readiness follows store recovery while liveness stays available', async t => {
+  const store = new InMemoryRegistryStore();
+  let ready = false;
+  store.isReady = () => ready;
+  const request = await registry(t, store);
+  assert.deepEqual(await request('GET', '/livez'), { status: 200, body: { live: true } });
+  assert.deepEqual(await request('GET', '/readyz'), { status: 503, body: { ready: false } });
+  ready = true;
+  assert.deepEqual(await request('GET', '/readyz'), { status: 200, body: { ready: true } });
 });

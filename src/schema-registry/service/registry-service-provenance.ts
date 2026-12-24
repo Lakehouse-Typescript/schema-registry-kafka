@@ -1,3 +1,4 @@
+import { ownEntry } from '../domain/dictionary.js';
 import { SchemaRegistryError, subjectNotFound, versionNotFound } from '../domain/errors.js';
 import type {
   ProvenanceVersion,
@@ -17,7 +18,7 @@ import {
 } from '../schema/logical.js';
 import { computeSchemaProvenance } from '../schema/provenance.js';
 import type { ParsedSchema, ResolvedSchemaReference, SchemaProvider } from '../schema/provider.js';
-import type { RegistryStore } from '../storage/store.js';
+import { readRegistry, type RegistryStore } from '../storage/store.js';
 import {
   formatLogicalConversionFailure,
   formatLogicalFinding,
@@ -49,8 +50,8 @@ export async function getRegistryProvenance(dependencies: ProvenanceDependencies
       `compatibilityPolicy may only be LOGICAL, not ${compatibilityPolicy}.`);
   }
 
-  return dependencies.store.read((state) => {
-    const history = [...(state.subjects[subject] ?? [])].sort((left, right) => left.version - right.version);
+  return readRegistry(dependencies.store, (state) => {
+    const history = [...(ownEntry(state.subjects, subject) ?? [])].sort((left, right) => left.version - right.version);
     if (history.length === 0) {throw subjectNotFound(subject);}
 
     const versionFor = (version: string): SubjectVersion => {

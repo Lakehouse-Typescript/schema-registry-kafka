@@ -8,6 +8,7 @@ import type { ParsedSchema, ResolvedSchemaReference, SchemaLocation, SchemaProvi
 import { assertLogicalSchemaDepth, logicalEnumValuesFromValue, logicalRulesFromValue, logicalSchemaToDdl } from './logical.js';
 import type { LogicalField, LogicalSchema, LogicalType } from './logical.js';
 import { entityKey, normalizedEntityPath, tagsForEntity, tagsFromValue, toSchemaTags, validateSchemaTags } from './tag-utils.js';
+import { parseSchemaJson, stringifySchemaJson } from './schema-json.js';
 
 type JsonSchema = boolean | { [key: string]: unknown };
 
@@ -50,8 +51,11 @@ function validateSchema(value: JsonSchema, references: readonly ResolvedSchemaRe
   const version = dialect(value);
   const validator = validatorFor(version);
   const addedReferences = new Map<string, string>();
+  const visited = new Set<ResolvedSchemaReference>();
   const addReferences = (entries: readonly ResolvedSchemaReference[]): void => {
     for (const reference of entries) {
+      if (visited.has(reference)) {continue;}
+      visited.add(reference);
       addReferences(reference.references);
       if (reference.schemaType !== 'JSON') {continue;}
       let referenced: unknown;
@@ -90,7 +94,7 @@ function validateSchema(value: JsonSchema, references: readonly ResolvedSchemaRe
 
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) {return `[${value.map(stableJson).join(',')}]`;}
-  if (typeof value !== 'object' || value === null) {return JSON.stringify(value);}
+  if (typeof value !== 'object' || value === null) {return stringifySchemaJson(value);}
   const object = value as Record<string, unknown>;
   return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${stableJson(object[key])}`).join(',')}}`;
 }
@@ -303,17 +307,16 @@ function jsonBranchUnionShape(value: Record<string, unknown>, name: string | nul
 
 function referenceSchemaMap(references: readonly ResolvedSchemaReference[]): Map<string, JsonSchema> {
   const schemas = new Map<string, JsonSchema>();
-  const visited = new Set<string>();
+  const visited = new Set<ResolvedSchemaReference>();
   const visit = (entries: readonly ResolvedSchemaReference[]): void => {
     for (const reference of entries) {
-      const key = `${reference.subject}\0${reference.version}`;
-      if (visited.has(key)) {continue;}
-      visited.add(key);
+      if (visited.has(reference)) {continue;}
+      visited.add(reference);
       visit(reference.references);
       if (reference.schemaType !== 'JSON') {continue;}
       let schema: unknown;
       try {
-        schema = JSON.parse(reference.schema) as unknown;
+        schema = parseSchemaJson(reference.schema);
       } catch (cause) {
         throw invalidSchema(`Invalid JSON Schema reference '${reference.name}': ${cause instanceof Error ? cause.message : String(cause)}`);
       }
@@ -358,9 +361,16 @@ const referenceAnnotations = new Set([
 
 function resolveExternalReferences(schema: JsonSchema, references: readonly ResolvedSchemaReference[]): JsonSchema {
   const resources = referenceSchemaMap(references);
+  const expanded = new WeakMap<object, JsonSchema>();
   const expand = (value: JsonSchema, root: JsonSchema, seen: ReadonlySet<string>): JsonSchema => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) {return value;}
     const current = value as Record<string, unknown>;
+    const previous = expanded.get(current);
+    if (previous !== undefined) {return previous;}
+    const remember = (result: JsonSchema): JsonSchema => {
+      expanded.set(current, result);
+      return result;
+    };
     if (typeof current.$ref === 'string') {
       const ref = current.$ref;
       const hash = ref.indexOf('#');
@@ -373,16 +383,16 @@ function resolveExternalReferences(schema: JsonSchema, references: readonly Reso
         const nextSeen = new Set(seen).add(referenceKey);
         const resolvedTarget = expand(target, targetRoot!, nextSeen);
         const siblings = expandKeywords(current, root, seen, true);
-        if (Object.keys(siblings).length === 0) {return resolvedTarget;}
+        if (Object.keys(siblings).length === 0) {return remember(resolvedTarget);}
         if (resolvedTarget !== null && typeof resolvedTarget === 'object' && !Array.isArray(resolvedTarget) &&
           Object.keys(siblings).every((key) => referenceAnnotations.has(key) || !Object.hasOwn(resolvedTarget, key))) {
-          return { ...(resolvedTarget as Record<string, unknown>), ...siblings };
+          return remember({ ...(resolvedTarget as Record<string, unknown>), ...siblings });
         }
         const annotations = Object.fromEntries(Object.entries(siblings).filter(([key]) => referenceAnnotations.has(key)));
-        return { ...annotations, allOf: [resolvedTarget, siblings] };
+        return remember({ ...annotations, allOf: [resolvedTarget, siblings] });
       }
     }
-    return expandKeywords(current, root, seen);
+    return remember(expandKeywords(current, root, seen));
   };
 
   function expandKeywords(current: Record<string, unknown>, root: JsonSchema,
@@ -747,28 +757,170 @@ function typeSet(value: unknown): Set<string> | undefined {
   return new Set();
 }
 
-function sameValue(a: unknown, b: unknown): boolean {
-  return stableJson(a) === stableJson(b);
+function isNumeric(value: unknown): value is number | bigint {
+  return typeof value === 'number' || typeof value === 'bigint';
 }
+
+function isUnconstrained(schema: JsonSchema): boolean {
+  if (schema === true) {return true;}
+  if (schema === false) {return false;}
+  const annotations = new Set(['$schema', '$id', '$comment', 'title', 'description', 'default', 'examples',
+    'deprecated', 'readOnly', 'writeOnly', 'definitions', '$defs']);
+  return Object.keys(schema).every((key) => annotations.has(key) || key.startsWith('x-'));
+}
+
+function sameValue(a: unknown, b: unknown, seen = new WeakMap<object, WeakSet<object>>()): boolean {
+  if (a === b) {return true;}
+  if (typeof a === 'bigint' && typeof b === 'number' && Number.isSafeInteger(b)) {return a === BigInt(b);}
+  if (typeof b === 'bigint' && typeof a === 'number' && Number.isSafeInteger(a)) {return b === BigInt(a);}
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null ||
+    Array.isArray(a) !== Array.isArray(b)) {return false;}
+  let pairs = seen.get(a);
+  if (pairs?.has(b)) {return true;}
+  if (!pairs) {pairs = new WeakSet(); seen.set(a, pairs);}
+  pairs.add(b);
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameValue(left[key], right[key], seen));
+}
+
+type JsonComparisonKind = 'empty' | 'string' | 'number' | 'boolean' | 'null' | 'object' | 'array' | 'const' | 'enum' | 'not' | 'ref';
+type JsonCombination = 'allOf' | 'anyOf' | 'oneOf';
+type JsonComparisonShape = { kind: JsonComparisonKind; schema: Record<string, unknown> } |
+  { kind: 'combined'; criterion: JsonCombination; branches: JsonSchema[] };
+
+const comparisonKeywords: Readonly<Record<Exclude<JsonComparisonKind, 'empty'>, readonly string[]>> = {
+  string: ['minLength', 'maxLength', 'pattern', 'format'],
+  number: ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'],
+  boolean: [], null: [],
+  object: ['properties', 'required', 'additionalProperties', 'patternProperties', 'dependencies',
+    'dependentRequired', 'dependentSchemas', 'minProperties', 'maxProperties', 'propertyNames'],
+  array: ['items', 'additionalItems', 'minItems', 'maxItems', 'uniqueItems', 'contains'],
+  const: ['const'], enum: ['enum'], not: ['not'], ref: ['$ref'],
+};
+
+function comparisonShape(schema: Record<string, unknown>, cache: WeakMap<object, JsonComparisonShape>): JsonComparisonShape {
+  const previous = cache.get(schema);
+  if (previous) {return previous;}
+  const remember = (shape: JsonComparisonShape): JsonComparisonShape => {cache.set(schema, shape); return shape;};
+  const combinations = (['allOf', 'anyOf', 'oneOf'] as const).filter((key) => Array.isArray(schema[key]));
+  if (combinations.length) {
+    const direct = Object.fromEntries(Object.entries(schema).filter(([key]) => !combinations.includes(key as JsonCombination)));
+    const hasDirect = Object.entries(direct).some(([key]) => !comparisonAnnotations.has(key) && !key.startsWith('x-'));
+    if (combinations.length === 1 && !hasDirect) {
+      const criterion = combinations[0]!;
+      return remember({ kind: 'combined', criterion, branches: (schema[criterion] as unknown[]).filter(isSchema) });
+    }
+    const branches: JsonSchema[] = hasDirect ? [direct] : [];
+    for (const criterion of combinations) {branches.push({ [criterion]: schema[criterion] });}
+    return remember({ kind: 'combined', criterion: 'allOf', branches });
+  }
+  if (Array.isArray(schema.type)) {
+    const types = schema.type.filter((type): type is string => typeof type === 'string');
+    const kinds = new Set(types.map((type) => type === 'integer' ? 'number' : type));
+    const typeSchema: Record<string, unknown> = { type: types };
+    const extra: JsonSchema[] = [];
+    for (const [kind, keywords] of Object.entries(comparisonKeywords)) {
+      const constraints = Object.fromEntries(keywords.filter((key) => Object.hasOwn(schema, key))
+        .map((key) => [key, schema[key]]));
+      if (Object.keys(constraints).length === 0) {continue;}
+      if (kinds.has(kind)) {Object.assign(typeSchema, constraints);}
+      else {extra.push(constraints);}
+    }
+    if (extra.length) {
+      return remember({ kind: 'combined', criterion: 'allOf', branches: [typeSchema, ...extra] });
+    }
+    const branches = types.map((type) => {
+      const kind = type === 'integer' ? 'number' : type;
+      const keywords = comparisonKeywords[kind as Exclude<JsonComparisonKind, 'empty'>] ?? [];
+      return { type, ...Object.fromEntries(keywords.filter((key) => Object.hasOwn(typeSchema, key))
+        .map((key) => [key, typeSchema[key]])) };
+    });
+    return remember({ kind: 'combined', criterion: 'anyOf', branches });
+  }
+  // Confluent treats independent keyword groups as an intersection.
+  const groups = new Map<Exclude<JsonComparisonKind, 'empty'>, Record<string, unknown>>();
+  const group = (kind: Exclude<JsonComparisonKind, 'empty'>): Record<string, unknown> => {
+    let entry = groups.get(kind);
+    if (!entry) {entry = {}; groups.set(kind, entry);}
+    return entry;
+  };
+  if (typeof schema.type === 'string' && ['string', 'number', 'integer', 'boolean', 'null', 'object', 'array'].includes(schema.type)) {
+    group(schema.type === 'integer' ? 'number' : schema.type as Exclude<JsonComparisonKind, 'empty'>).type = schema.type;
+  }
+  for (const [kind, keywords] of Object.entries(comparisonKeywords)) {
+    for (const key of keywords) {
+      if (Object.hasOwn(schema, key)) {group(kind as Exclude<JsonComparisonKind, 'empty'>)[key] = schema[key];}
+    }
+  }
+  if (groups.size === 0) {return remember({ kind: 'empty', schema });}
+  if (groups.size === 1) {
+    const [kind] = groups.keys();
+    const leaf = { ...schema };
+    if (kind === 'number' && leaf.type === undefined) {leaf.type = 'number';}
+    else if (kind && !['const', 'enum', 'not', 'ref'].includes(kind) && leaf.type === undefined) {leaf.type = kind;}
+    return remember({ kind: kind!, schema: leaf });
+  }
+  const branches: JsonSchema[] = [];
+  for (const [kind, leaf] of groups) {
+    if (!['const', 'enum', 'not', 'ref'].includes(kind) && leaf.type === undefined) {leaf.type = kind;}
+    branches.push(leaf);
+  }
+  return remember({ kind: 'combined', criterion: 'allOf', branches });
+}
+
+const comparisonAnnotations = new Set(['$schema', '$id', '$anchor', '$comment', 'title', 'description', 'default',
+  'examples', 'deprecated', 'readOnly', 'writeOnly', 'definitions', '$defs', 'confluent:tags']);
 
 function schemaSubset(
   writerInput: JsonSchema,
   readerInput: JsonSchema,
   path: string,
   messages: string[],
-  seen: Set<string>,
+  seen: WeakMap<object, WeakMap<object, boolean | 'visiting'>>,
   policy: CompatibilityPolicy,
+  shapes = new WeakMap<object, JsonComparisonShape>(),
 ): boolean {
   if (writerInput === false || readerInput === true) {return true;}
+  if (writerInput === true && isUnconstrained(readerInput)) {return true;}
   if (writerInput === true || readerInput === false) {
     messages.push(`${path}: one schema accepts values the other rejects`);
     return false;
   }
-  const writer = writerInput;
-  const reader = readerInput;
-  const pair = `${stableJson(writer)}=>${stableJson(reader)}`;
-  if (seen.has(pair)) {return true;}
-  const nextSeen = new Set(seen).add(pair);
+  if (writerInput.type !== undefined && typeSet(writerInput.type)?.size === 0) {return true;}
+  if (readerInput.type !== undefined && typeSet(readerInput.type)?.size === 0) {
+    messages.push(`${path}: schema types differ`);
+    return false;
+  }
+  let pairs = seen.get(writerInput);
+  if (!pairs) {pairs = new WeakMap(); seen.set(writerInput, pairs);}
+  const previous = pairs.get(readerInput);
+  if (previous !== undefined) {
+    if (previous === false) {messages.push(`${path}: schema constraints differ`);}
+    return previous !== false;
+  }
+  pairs.set(readerInput, 'visiting');
+  const nextSeen = seen;
+  const writerShape = comparisonShape(writerInput, shapes);
+  const readerShape = comparisonShape(readerInput, shapes);
+  if (readerShape.kind === 'empty') {pairs.set(readerInput, true); return true;}
+  if (writerShape.kind === 'combined' || readerShape.kind === 'combined') {
+    const compatible = compareCombined(writerShape, readerShape);
+    pairs.set(readerInput, compatible);
+    if (!compatible) {
+      messages.push(`${path}: ${Array.isArray(readerInput.enum) ? 'writer may produce values outside the reader enum' : 'combined schema constraints differ'}`);
+    }
+    return compatible;
+  }
+  if (writerShape.kind !== readerShape.kind) {
+    pairs.set(readerInput, false);
+    messages.push(`${path}: schema types differ`);
+    return false;
+  }
+  const writer = writerShape.schema;
+  const reader = readerShape.schema;
   let compatible = true;
   const note = (message: string): void => { messages.push(`${path}: ${message}`); compatible = false; };
 
@@ -778,12 +930,58 @@ function schemaSubset(
   checkProperties();
   checkItems();
   checkKeywords();
+  pairs.set(readerInput, compatible);
   return compatible;
+
+  function compareCombined(original: JsonComparisonShape, updated: JsonComparisonShape): boolean {
+    const matches = (left: JsonSchema, right: JsonSchema): boolean =>
+      schemaSubset(left, right, path, [], nextSeen, policy, shapes);
+    if (original.kind === 'combined' && updated.kind !== 'combined') {
+      if (original.branches.length === 1 || original.criterion === 'allOf') {
+        return original.branches.some((branch) => matches(branch, readerInput));
+      }
+      return false;
+    }
+    if (updated.kind === 'combined' && original.kind !== 'combined') {
+      if (updated.branches.length === 1 || updated.criterion !== 'allOf') {
+        return updated.branches.some((branch) => matches(writerInput, branch));
+      }
+      return false;
+    }
+    if (original.kind !== 'combined' || updated.kind !== 'combined') {return false;}
+    const left = original.branches;
+    const right = updated.branches;
+    const sameCriterion = original.criterion === updated.criterion;
+    if (!sameCriterion && updated.criterion !== 'anyOf' && !(left.length === 1 && right.length === 1) &&
+      !(left.length === 1 && updated.criterion === 'oneOf') && !(right.length === 1 && original.criterion === 'allOf')) {
+      return false;
+    }
+    if (left.length < right.length && updated.criterion === 'allOf' ||
+      left.length > right.length && original.criterion !== 'allOf') {return false;}
+    const leftIsSmaller = left.length <= right.length;
+    const smaller = leftIsSmaller ? left : right;
+    const larger = leftIsSmaller ? right : left;
+    const assigned = new Map<number, number>();
+    const match = (index: number, visited: Set<number>): boolean => {
+      for (let candidate = 0; candidate < larger.length; candidate += 1) {
+        if (visited.has(candidate)) {continue;}
+        const a = leftIsSmaller ? smaller[index]! : larger[candidate]!;
+        const b = leftIsSmaller ? larger[candidate]! : smaller[index]!;
+        if (!matches(a, b)) {continue;}
+        visited.add(candidate);
+        const prior = assigned.get(candidate);
+        if (prior === undefined || match(prior, visited)) {assigned.set(candidate, index); return true;}
+      }
+      return false;
+    };
+    return smaller.every((_branch, index) => match(index, new Set()));
+  }
 
   function checkType(): void {
     const writerType = typeSet(writer.type);
     const readerType = typeSet(reader.type);
-    if (readerType && (!writerType || [...writerType].some((type) => !readerType.has(type)))) {
+    if (readerType && (!writerType || [...writerType].some((type) =>
+      !readerType.has(type) && !(type === 'integer' && readerType.has('number'))))) {
       note('writer permits JSON types excluded by the reader');
     }
   }
@@ -814,18 +1012,19 @@ function schemaSubset(
     for (const key of ['minimum', 'exclusiveMinimum', 'minLength', 'minItems', 'minProperties'] as const) {
       const readerValue = reader[key];
       const writerValue = writer[key];
-      if (typeof readerValue === 'number' && (typeof writerValue !== 'number' || writerValue < readerValue)) {
+      if (isNumeric(readerValue) && (!isNumeric(writerValue) || writerValue < readerValue)) {
         note(`writer does not guarantee ${key} ${readerValue}`);
       }
     }
     for (const key of ['maximum', 'exclusiveMaximum', 'maxLength', 'maxItems', 'maxProperties'] as const) {
       const readerValue = reader[key];
       const writerValue = writer[key];
-      if (typeof readerValue === 'number' && (typeof writerValue !== 'number' || writerValue > readerValue)) {
+      if (isNumeric(readerValue) && (!isNumeric(writerValue) || writerValue > readerValue)) {
         note(`writer does not guarantee ${key} ${readerValue}`);
       }
     }
-    if (typeof reader.multipleOf === 'number' && writer.multipleOf !== reader.multipleOf) {
+    if (typeof reader.multipleOf === 'number' && writer.multipleOf !== reader.multipleOf &&
+      !(typeof writer.multipleOf === 'number' && Number.isInteger(writer.multipleOf / reader.multipleOf))) {
       note('multipleOf constraints differ');
     }
     if (typeof reader.pattern === 'string' && writer.pattern !== reader.pattern) {note('pattern constraints differ');}
@@ -851,24 +1050,66 @@ function schemaSubset(
 
     for (const [name, readerProperty] of Object.entries(readerProperties)) {
       if (!isSchema(readerProperty)) {continue;}
-      const writerProperty = writerProperties[name];
+      const writerProperty = Object.hasOwn(writerProperties, name) ? writerProperties[name] : undefined;
       if (writerProperty !== undefined && isSchema(writerProperty)) {
-        if (!schemaSubset(writerProperty, readerProperty, `${path}.properties.${name}`, messages, nextSeen, policy)) {compatible = false;}
-      } else if (readerProperty === false && writer.additionalProperties !== false) {
-        note(`writer may produce property '${name}' that the reader rejects`);
+        if (!schemaSubset(writerProperty, readerProperty, `${path}.properties.${name}`, messages, nextSeen, policy, shapes)) {compatible = false;}
+      } else if (isOpenContentModel(writer)) {
+        if (policy !== 'LENIENT' && !isUnconstrained(readerProperty)) {
+          note(`property '${name}' was added to an open object`);
+        }
+      } else {
+        const allowed = partialPropertySchema(writer, name);
+        if (allowed !== undefined && !schemaSubset(allowed, readerProperty, `${path}.properties.${name}`, messages, nextSeen, policy, shapes) &&
+          policy !== 'LENIENT') {
+          compatible = false;
+        }
+      }
+    }
+    for (const [name, property] of Object.entries(writerProperties)) {
+      if (Object.hasOwn(readerProperties, name) || !isSchema(property) || isOpenContentModel(reader)) {continue;}
+      const allowed = partialPropertySchema(reader, name);
+      if (allowed !== undefined) {
+        if (!schemaSubset(property, allowed, `${path}.properties.${name}`, messages, nextSeen, policy, shapes) &&
+          policy !== 'LENIENT') {compatible = false;}
+      } else if (property !== false) {
+        note(`property '${name}' was removed from a closed object`);
       }
     }
     checkAdditionalProperties();
   }
 
-  function checkAdditionalProperties(): void {
-    if (reader.additionalProperties === false) {
-      const writerAllowsExtras = writer.additionalProperties !== false && policy !== 'LENIENT';
-      if (writerAllowsExtras) {note('writer may produce additional properties that the reader rejects');}
-    } else if (isSchema(reader.additionalProperties) && isSchema(writer.additionalProperties)) {
-      if (policy !== 'LENIENT' && !schemaSubset(writer.additionalProperties, reader.additionalProperties,
-        `${path}.additionalProperties`, messages, nextSeen, policy)) {compatible = false;}
+  function isOpenContentModel(schema: Record<string, unknown>): boolean {
+    const patterns = schema.patternProperties;
+    return schema.additionalProperties !== false && (typeof schema.additionalProperties !== 'object' || schema.additionalProperties === null) &&
+      !(typeof patterns === 'object' && patterns !== null && Object.keys(patterns).length > 0);
+  }
+
+  function partialPropertySchema(schema: Record<string, unknown>, name: string): JsonSchema | undefined {
+    const patterns = schema.patternProperties;
+    if (typeof patterns === 'object' && patterns !== null && !Array.isArray(patterns)) {
+      for (const [pattern, value] of Object.entries(patterns)) {
+        if (isSchema(value) && new RegExp(pattern, 'u').test(name)) {return value;}
+      }
     }
+    const additional = schema.additionalProperties;
+    return typeof additional === 'object' && additional !== null && isSchema(additional) ? additional : undefined;
+  }
+
+  function checkAdditionalProperties(): void {
+    const writerAllows = writer.additionalProperties !== false;
+    const readerAllows = reader.additionalProperties !== false;
+    if (writerAllows !== readerAllows) {
+      if (!readerAllows && policy !== 'LENIENT') {note('writer may produce additional properties that the reader rejects');}
+      return;
+    }
+    if (!writerAllows) {return;}
+    const original = typeof writer.additionalProperties === 'object' && writer.additionalProperties !== null && isSchema(writer.additionalProperties)
+      ? writer.additionalProperties : undefined;
+    const updated = typeof reader.additionalProperties === 'object' && reader.additionalProperties !== null && isSchema(reader.additionalProperties)
+      ? reader.additionalProperties : undefined;
+    if (!original && updated && policy !== 'LENIENT') {note('additionalProperties was narrowed');}
+    else if (original && updated && policy !== 'LENIENT' && !schemaSubset(original, updated,
+      `${path}.additionalProperties`, messages, nextSeen, policy, shapes)) {compatible = false;}
   }
 
   function checkItems(): void {
@@ -877,7 +1118,7 @@ function schemaSubset(
     if (readerItems !== undefined) {
       if (writerItems === undefined || !isSchema(writerItems) || !isSchema(readerItems)) {
         if (!sameValue(writerItems, readerItems)) {note('array item constraints differ');}
-      } else if (!schemaSubset(writerItems, readerItems, `${path}.items`, messages, nextSeen, policy)) {
+      } else if (!schemaSubset(writerItems, readerItems, `${path}.items`, messages, nextSeen, policy, shapes)) {
         compatible = false;
       }
     }
@@ -892,10 +1133,11 @@ function schemaSubset(
       '$schema', '$id', '$anchor', '$comment', 'title', 'description', 'default', 'examples',
       'type', 'enum', 'const', 'minimum', 'exclusiveMinimum', 'maximum', 'exclusiveMaximum', 'multipleOf',
       'minLength', 'maxLength', 'pattern', 'format', 'minItems', 'maxItems', 'uniqueItems', 'items',
-      'minProperties', 'maxProperties', 'required', 'properties', 'additionalProperties', 'definitions', '$defs', 'confluent:tags',
+      'minProperties', 'maxProperties', 'required', 'properties', 'additionalProperties', 'patternProperties', 'definitions', '$defs', 'confluent:tags',
+      'anyOf', 'oneOf', 'allOf', 'deprecated', 'readOnly', 'writeOnly',
     ]);
     for (const key of new Set([...Object.keys(writer), ...Object.keys(reader)])) {
-      if (supported.has(key)) {continue;}
+      if (supported.has(key) || key.startsWith('x-')) {continue;}
       if (!sameValue(writer[key], reader[key])) {note(`unsupported keyword '${key}' differs`);}
     }
   }
@@ -914,12 +1156,12 @@ export class JsonSchemaProvider implements SchemaProvider {
   parse(source: string, normalize = false, references: readonly ResolvedSchemaReference[] = []): ParsedSchema {
     let value: unknown;
     try {
-      value = JSON.parse(source) as unknown;
+      value = parseSchemaJson(source);
     } catch (cause) {
       throw invalidSchema(`Invalid JSON Schema: ${cause instanceof Error ? cause.message : String(cause)}`);
     }
     if (!isSchema(value)) {throw invalidSchema('JSON Schema must be an object or boolean');}
-    validateSchema(value, references);
+    validateSchema(JSON.parse(source) as JsonSchema, references);
     const root = typeof value === 'object' && value !== null && !Array.isArray(value)
       ? value as Record<string, unknown>
       : undefined;
@@ -927,7 +1169,7 @@ export class JsonSchemaProvider implements SchemaProvider {
     return {
       schemaType: this.schemaType,
       source,
-      canonical: normalize ? stableJson(value) : JSON.stringify(value),
+      canonical: normalize ? stableJson(value) : stringifySchemaJson(value),
       value,
       topLevelFields: typeof properties === 'object' && properties !== null && !Array.isArray(properties)
         ? Object.keys(properties as Record<string, unknown>)
@@ -952,7 +1194,7 @@ export class JsonSchemaProvider implements SchemaProvider {
     if (additions.length === 0 && removals.length === 0) {return source;}
     let value: unknown;
     try {
-      value = JSON.parse(source) as unknown;
+      value = parseSchemaJson(source);
     } catch (cause) {
       throw invalidSchema(`Invalid JSON Schema: ${cause instanceof Error ? cause.message : String(cause)}`);
     }
@@ -983,7 +1225,7 @@ export class JsonSchemaProvider implements SchemaProvider {
       if (tags.length > 0) {target.node['confluent:tags'] = tags;}
       else {delete target.node['confluent:tags'];}
     }
-    return JSON.stringify(value);
+    return stringifySchemaJson(value);
   }
 
   locationTree(schema: ParsedSchema): SchemaLocation {
@@ -1007,7 +1249,7 @@ export class JsonSchemaProvider implements SchemaProvider {
     const messages: string[] = [];
     const writerSchema = resolveExternalReferences(writer.value, writer.resolvedReferences ?? []);
     const readerSchema = resolveExternalReferences(reader.value, reader.resolvedReferences ?? []);
-    const isCompatible = schemaSubset(writerSchema, readerSchema, '$', messages, new Set(), policy);
+    const isCompatible = schemaSubset(writerSchema, readerSchema, '$', messages, new WeakMap(), policy);
     return { isCompatible, messages: isCompatible ? [] : messages };
   }
 }

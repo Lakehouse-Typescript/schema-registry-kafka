@@ -45,6 +45,7 @@ export {
   type TagSchemaRequest,
 } from './domain/types.js';
 export { SchemaRegistryError } from './domain/errors.js';
+export type { RegistryLogEvent, RegistryLogger } from './diagnostics.js';
 export { BasicSchemaRegistryAuthenticator } from './basic-authenticator.js';
 export type { BasicSchemaRegistryAuthenticatorOptions } from './basic-authenticator.js';
 export { SchemaRegistryHttpServer } from './server.js';

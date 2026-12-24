@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { ownEntry, setOwnEntry } from '../domain/dictionary.js';
 import {
   compatibilityLevels,
   registryModes,
@@ -22,6 +24,14 @@ const DEFAULT_CONTEXT = '.';
 export interface KafkaRegistryRecord {
   key: string;
   value: string | null;
+}
+
+export class InvalidRegistryKeyError extends Error {
+  override readonly name = 'InvalidRegistryKeyError';
+}
+
+export class InvalidRegistryRecordError extends Error {
+  override readonly name = 'InvalidRegistryRecordError';
 }
 
 interface KafkaKey {
@@ -55,8 +65,8 @@ function isAssociationValue(value: unknown): value is Record<string, unknown> & 
 }
 
 export function diffRegistryState(before: RegistryState, after: RegistryState): KafkaRegistryRecord[] {
-  const previous = recordsByKey(before);
-  const current = recordsByKey(after);
+  const previous = recordsByKey({ ...before, subjects: {} });
+  const current = recordsByKey({ ...after, subjects: {} });
   const keys = [...new Set([...previous.keys(), ...current.keys()])].sort();
   const records: KafkaRegistryRecord[] = [];
   for (const key of keys) {
@@ -65,7 +75,34 @@ export function diffRegistryState(before: RegistryState, after: RegistryState): 
     if (newValue === undefined) {records.push({ key, value: null });}
     else if (oldValue !== newValue) {records.push({ key, value: newValue });}
   }
-  return records;
+  const equalSchemas = new Map<string, boolean>();
+  const subjects = new Set([...Object.keys(before.subjects), ...Object.keys(after.subjects)]);
+  for (const subject of subjects) {
+    const oldVersions = new Map((ownEntry(before.subjects, subject) ?? []).map((version) => [version.version, version]));
+    const newVersions = new Map((ownEntry(after.subjects, subject) ?? []).map((version) => [version.version, version]));
+    for (const number of new Set([...oldVersions.keys(), ...newVersions.keys()])) {
+      const oldVersion = oldVersions.get(number);
+      const newVersion = newVersions.get(number);
+      const oldSchema = oldVersion && before.schemas[schemaStoreKey(oldVersion.context, oldVersion.id)];
+      const newSchema = newVersion && after.schemas[schemaStoreKey(newVersion.context, newVersion.id)];
+      if (!oldSchema && !newSchema) {continue;}
+      if (oldVersion && newVersion && oldSchema && newSchema && isDeepStrictEqual(oldVersion, newVersion)) {
+        const schemaKey = schemaStoreKey(oldVersion.context, oldVersion.id);
+        let equal = equalSchemas.get(schemaKey);
+        if (equal === undefined) {
+          equal = isDeepStrictEqual(oldSchema, newSchema);
+          equalSchemas.set(schemaKey, equal);
+        }
+        if (equal) {continue;}
+      }
+      const oldValue = oldVersion && oldSchema ? JSON.stringify(schemaVersionValue(subject, oldVersion, oldSchema)) : undefined;
+      const newValue = newVersion && newSchema ? JSON.stringify(schemaVersionValue(subject, newVersion, newSchema)) : undefined;
+      if (oldValue !== newValue) {
+        records.push({ key: JSON.stringify({ keytype: 'SCHEMA', subject, version: number, magic: 1 }), value: newValue ?? null });
+      }
+    }
+  }
+  return records.sort((left, right) => left.key < right.key ? -1 : left.key > right.key ? 1 : 0);
 }
 
 export function recordsForRegistryState(state: RegistryState): KafkaRegistryRecord[] {
@@ -86,15 +123,29 @@ export function applyRegistryRecord(
   keyJson: string,
   valueJson: string | undefined,
   timestamp: string | undefined,
+  options: { strict?: boolean } = {},
 ): void {
   let key: KafkaKey;
   try {
     key = JSON.parse(keyJson) as KafkaKey;
   } catch (cause) {
-    throw new Error('Kafka Schema Registry key is invalid JSON', { cause });
+    throw new InvalidRegistryKeyError('Kafka Schema Registry key is invalid JSON', { cause });
   }
+  if (!isObject(key)) {throw new InvalidRegistryKeyError('Kafka Schema Registry key is not an object');}
   if (key.keytype === 'NOOP' || key.keytype === undefined) {return;}
+  if (!['SCHEMA', 'CONFIG', 'MODE', 'ASSOC', 'CONTEXT', 'DELETE_SUBJECT', 'CLEAR_SUBJECT'].includes(String(key.keytype))) {
+    return;
+  }
   const value = valueJson === undefined ? undefined : parseValue(valueJson);
+  if (options.strict && key.keytype === 'SCHEMA' &&
+    (typeof key.subject !== 'string' || !Number.isSafeInteger(key.version) || Number(key.version) < 1 ||
+      value !== undefined && value !== null &&
+      (!isObject(value) || typeof value.schema !== 'string' || !Number.isSafeInteger(value.id) || Number(value.id) < 0))) {
+    throw new InvalidRegistryRecordError('Kafka Schema Registry schema record is invalid');
+  }
+  if (options.strict && value !== undefined && value !== null && !isObject(value)) {
+    throw new InvalidRegistryRecordError('Kafka Schema Registry record value is not an object');
+  }
 
   switch (key.keytype) {
     case 'SCHEMA':
@@ -125,7 +176,7 @@ export function applyRegistryRecord(
 function recordsByKey(state: RegistryState): Map<string, string> {
   const records = new Map<string, string>();
   for (const subject of Object.keys(state.subjects).sort()) {
-    for (const version of [...state.subjects[subject]!].sort((left, right) => left.version - right.version)) {
+    for (const version of [...ownEntry(state.subjects, subject)!].sort((left, right) => left.version - right.version)) {
       const schema = state.schemas[schemaStoreKey(version.context, version.id)];
       if (!schema) {continue;}
       const value = schemaVersionValue(subject, version, schema);
@@ -139,7 +190,7 @@ function recordsByKey(state: RegistryState): Map<string, string> {
     records.set(key, JSON.stringify(configValue(undefined, state.globalConfig)));
   }
   for (const subject of Object.keys(state.subjectConfigs).sort()) {
-    const config = state.subjectConfigs[subject];
+    const config = ownEntry(state.subjectConfigs, subject);
     if (!config || Object.keys(config).length === 0) {continue;}
     const key = JSON.stringify({ keytype: 'CONFIG', subject, magic: 0 });
     records.set(key, JSON.stringify(configValue(subject, config)));
@@ -156,7 +207,7 @@ function recordsByKey(state: RegistryState): Map<string, string> {
     records.set(key, JSON.stringify({ subject, mode }));
   }
   for (const subject of Object.keys(state.subjectModes).sort()) {
-    const mode = state.subjectModes[subject];
+    const mode = ownEntry(state.subjectModes, subject);
     if (!mode) {continue;}
     const key = JSON.stringify({ keytype: 'MODE', subject, magic: 0 });
     records.set(key, JSON.stringify({ subject, mode }));
@@ -251,7 +302,7 @@ function applySchemaRecord(state: RegistryState, key: KafkaKey, value: unknown, 
   if (typeof key.subject !== 'string' || !Number.isSafeInteger(key.version) || Number(key.version) < 1) {return;}
   const subject = key.subject;
   const versionNumber = Number(key.version);
-  const versions = state.subjects[subject] ?? [];
+  const versions = ownEntry(state.subjects, subject) ?? [];
   const existingIndex = versions.findIndex((entry) => entry.version === versionNumber);
   if (value === undefined || value === null) {
     removeSchemaVersion(state, subject, versions, existingIndex);
@@ -287,7 +338,13 @@ function applySchemaRecord(state: RegistryState, key: KafkaKey, value: unknown, 
     ...(versionMetadata.schemaMetadata ? { metadata: versionMetadata.schemaMetadata } : {}),
     ...(ruleSet ? { ruleSet } : {}),
   };
-  state.schemas[schemaStoreKey(context, id)] = schema;
+  const schemaKey = schemaStoreKey(context, id);
+  const previous = state.schemas[schemaKey];
+  if (previous && previous.fingerprint !== guid) {
+    const previousKey = fingerprintStoreKey(context, previous.fingerprint);
+    if (state.fingerprints[previousKey] === id) {delete state.fingerprints[previousKey];}
+  }
+  state.schemas[schemaKey] = schema;
   state.fingerprints[fingerprintStoreKey(context, guid)] = id;
   state.contexts[context] = true;
   state.nextSchemaIds[context] = Math.max(state.nextSchemaIds[context] ?? 1, id + 1);
@@ -303,7 +360,6 @@ function applySchemaRecord(state: RegistryState, key: KafkaKey, value: unknown, 
     ...(versionMetadata.versionMetadata ? { metadata: versionMetadata.versionMetadata } : {}),
   };
   saveSchemaVersion(state, subject, versions, existingIndex, version);
-  rebuildFingerprintIndex(state);
 }
 
 function saveSchemaVersion(
@@ -312,8 +368,8 @@ function saveSchemaVersion(
   if (existingIndex >= 0) {versions.splice(existingIndex, 1, version);}
   else {versions.push(version);}
   versions.sort((left, right) => left.version - right.version);
-  state.subjects[subject] = versions;
-  state.deletedSubjects[subject] = versions.every((entry) => entry.deleted);
+  setOwnEntry(state.subjects, subject, versions);
+  setOwnEntry(state.deletedSubjects, subject, versions.every((entry) => entry.deleted));
 }
 
 function removeSchemaVersion(
@@ -324,8 +380,8 @@ function removeSchemaVersion(
     delete state.subjects[subject];
     delete state.deletedSubjects[subject];
   } else {
-    state.subjects[subject] = versions;
-    state.deletedSubjects[subject] = versions.every((entry) => entry.deleted);
+    setOwnEntry(state.subjects, subject, versions);
+    setOwnEntry(state.deletedSubjects, subject, versions.every((entry) => entry.deleted));
   }
   removeOrphanSchemas(state);
 }
@@ -342,7 +398,7 @@ function applyConfigRecord(state: RegistryState, key: KafkaKey, value: unknown):
   if (!isObject(value)) {return;}
   const config = parseConfig(value);
   if (typeof key.subject === 'string') {
-    state.subjectConfigs[key.subject] = config;
+    setOwnEntry(state.subjectConfigs, key.subject, config);
     const context = contextForSubject(key.subject);
     state.contexts[context] = true;
   } else {
@@ -365,7 +421,7 @@ function applyModeRecord(state: RegistryState, key: KafkaKey, value: unknown): v
     return;
   }
   if (value === undefined || value === null) {delete state.subjectModes[subject];}
-  else {state.subjectModes[subject] = parseMode(value);}
+  else {setOwnEntry(state.subjectModes, subject, parseMode(value));}
 }
 
 function applyAssociationRecord(state: RegistryState, key: KafkaKey, value: unknown, timestamp?: string): void {
@@ -429,14 +485,14 @@ function applyDeleteSubjectRecord(state: RegistryState, key: KafkaKey, value: un
   }
   if (!subject || !isObject(value) || !Number.isSafeInteger(value.version)) {return;}
   const watermark = Number(value.version);
-  const versions = state.subjects[subject];
+  const versions = ownEntry(state.subjects, subject);
   if (!versions) {return;}
   for (const version of versions) {
     if (version.version <= watermark) {
       version.deleted = true;
     }
   }
-  state.deletedSubjects[subject] = versions.length > 0 && versions.every((version) => version.deleted);
+  setOwnEntry(state.deletedSubjects, subject, versions.length > 0 && versions.every((version) => version.deleted));
 }
 
 function removeOrphanSchemas(state: RegistryState): void {
@@ -630,7 +686,7 @@ function parseValue(value: string): unknown {
   try {
     return JSON.parse(value) as unknown;
   } catch (cause) {
-    throw new Error('Kafka Schema Registry value is invalid JSON', { cause });
+    throw new InvalidRegistryRecordError('Kafka Schema Registry value is invalid JSON', { cause });
   }
 }
 

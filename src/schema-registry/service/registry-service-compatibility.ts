@@ -33,6 +33,7 @@ export function checkRegistryCompatibility(dependencies: CompatibilityDependenci
   if (validateFields) {
     messages.push(...reservedFieldMessages(state, versions, candidate, candidateMetadata));
   }
+  if (level === 'NONE') {return { isCompatible: messages.length === 0, messages };}
   if (compatibilityPolicy === 'LOGICAL' &&
     !(level.startsWith('BACKWARD') || level.startsWith('FULL'))) {
     messages.push(`compatibilityLevel='${level}' doesn't work with compatibilityPolicy='LOGICAL'. Use BACKWARD or FULL.`);

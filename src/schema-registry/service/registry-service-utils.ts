@@ -1,3 +1,4 @@
+import { ownEntry } from '../domain/dictionary.js';
 import {
   configNotFound,
   invalidSchema,
@@ -60,7 +61,7 @@ export function versionNumber(value: number | string): number | undefined {
 }
 
 export function currentVersions(state: RegistryState, subject: string): SubjectVersion[] {
-  return state.subjects[subject] ?? [];
+  return ownEntry(state.subjects, subject) ?? [];
 }
 
 export function reservedSchemaFields(metadata: SchemaMetadata | undefined): Set<string> {
@@ -147,7 +148,7 @@ export function normalizeConfigScopeSubject(subject: string | undefined): string
 export function effectiveConfigInScope(state: RegistryState, subject?: string): RegistryConfig {
   let config: Partial<RegistryConfig> = {
     compatibilityLevel: defaultCompatibilityLevel,
-    ...state.subjectConfigs[globalContextScope],
+    ...ownEntry(state.subjectConfigs, globalContextScope),
   };
   const globalConfig = state.globalConfigExplicit ? state.globalConfig : {};
   const scopeSubject = normalizeConfigScopeSubject(subject);
@@ -159,15 +160,15 @@ export function effectiveConfigInScope(state: RegistryState, subject?: string): 
   if (context === '.') {
     config = { ...config, ...globalConfig };
   } else if (context !== globalContextScope) {
-    config = { ...config, ...state.subjectConfigs[context] };
+    config = { ...config, ...ownEntry(state.subjectConfigs, context) };
   }
-  return { ...config, ...state.subjectConfigs[scopeSubject] } as RegistryConfig;
+  return { ...config, ...ownEntry(state.subjectConfigs, scopeSubject) } as RegistryConfig;
 }
 
 export function exactConfigInScope(state: RegistryState, subject?: string): RegistryConfig {
   const scopeSubject = normalizeConfigScopeSubject(subject);
   if (scopeSubject === undefined) {return state.globalConfig;}
-  const exact = state.subjectConfigs[scopeSubject];
+  const exact = ownEntry(state.subjectConfigs, scopeSubject);
   if (exact === undefined) {
     if (scopeSubject === globalContextScope) {
       return { compatibilityLevel: defaultCompatibilityLevel };

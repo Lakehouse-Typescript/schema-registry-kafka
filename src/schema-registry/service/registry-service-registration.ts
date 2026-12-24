@@ -1,3 +1,4 @@
+import { setOwnEntry } from '../domain/dictionary.js';
 import { invalidVersion, SchemaRegistryError } from '../domain/errors.js';
 import type {
   RegisterSchemaRequest,
@@ -35,7 +36,7 @@ export function storeRegistration(state: RegistryState, registration: Registrati
   let id = state.fingerprints[fingerprintKey];
   let schemaRecord = id === undefined ? undefined : state.schemas[schemaStoreKey(context, id)];
   if (request.id !== undefined) {
-    if (schemaRecord && schemaRecord.id !== request.id) {
+    if (schemaRecord && schemaRecord.id !== request.id && !registration.importOrForward) {
       throw new SchemaRegistryError(409, 409, `Schema id ${request.id} does not match the existing schema id ${schemaRecord.id}`);
     }
     const requestedIdSchema = state.schemas[schemaStoreKey(context, request.id)];
@@ -83,7 +84,7 @@ function storeSubjectVersion(state: RegistryState, registration: RegistrationRec
     const existingAtVersion = history.find((entry) => entry.version === version);
     if (existingAtVersion && existingAtVersion.id === id && existingAtVersion.deleted) {
       existingAtVersion.deleted = false;
-      state.deletedSubjects[subject] = false;
+      setOwnEntry(state.deletedSubjects, subject, false);
       return { id, version, guid };
     }
     throw new SchemaRegistryError(409, 409, `Version ${version} already exists for subject '${subject}'`);
@@ -99,8 +100,8 @@ function storeSubjectVersion(state: RegistryState, registration: RegistrationRec
   };
   history.push(subjectVersion);
   history.sort((left, right) => left.version - right.version);
-  state.subjects[subject] = history;
-  state.deletedSubjects[subject] = false;
+  setOwnEntry(state.subjects, subject, history);
+  setOwnEntry(state.deletedSubjects, subject, false);
   return { id, version, guid };
 }
 

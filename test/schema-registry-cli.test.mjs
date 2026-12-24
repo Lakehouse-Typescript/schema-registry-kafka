@@ -67,7 +67,7 @@ test('the registry command forwards Kafka settings from properties and environme
     REGISTRY_CLI_OPTIONS_FILE: options,
   });
   assert.deepEqual(JSON.parse(await readFile(options, 'utf8')), {
-    brokers: ['first:9092', 'second:9093'], readConsistency: 'local', clientId: 'registry-client',
+    brokers: ['first:9092', 'second:9093'], readConsistency: 'local', replayPolicy: 'skip-invalid', clientId: 'registry-client',
     topic: 'schemas-v2', legacyTopic: 'legacy', transactionalId: 'registry-writer', replicationFactor: 3,
   });
   assert.deepEqual(await (await fetch(`${base}/subjects`)).json(), []);

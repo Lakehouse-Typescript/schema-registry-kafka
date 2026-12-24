@@ -1,3 +1,4 @@
+import { includeLogicalProtoImports, prepareProtoFiles, withoutSchemaTagOptions } from '../../protobuf-imports.js';
 import { compileProtoFiles, includeWellKnownImports, parseProto } from 'buffers-protocol/compiler';
 import type {
   ProtoDeclaration,
@@ -41,31 +42,6 @@ function collectDeclarations(
       enums.set(name, declaration);
     }
   }
-}
-
-const logicalProtoSources = new Map<string, string>([
-  ['google/type/date.proto', 'syntax = "proto3"; package google.type; message Date { int32 year = 1; int32 month = 2; int32 day = 3; }'],
-  ['google/type/timeofday.proto', 'syntax = "proto3"; package google.type; message TimeOfDay { int32 hours = 1; int32 minutes = 2; int32 seconds = 3; int32 nanos = 4; }'],
-  ['confluent/type/decimal.proto', 'syntax = "proto3"; package confluent.type; message Decimal { bytes value = 1; uint32 precision = 2; int32 scale = 3; }'],
-  ['confluent/type/variant.proto', 'syntax = "proto3"; package confluent.type; message Variant { bytes metadata = 1; bytes value = 2; }'],
-  ['confluent/meta.proto', 'syntax = "proto2"; package confluent; import "google/protobuf/descriptor.proto"; message Meta { optional string doc = 1; map<string, string> params = 2; repeated string tags = 3; repeated Rule rules = 4; } message Rule { optional string name = 1; optional string doc = 2; optional string expr = 3; optional string sql = 4; } extend google.protobuf.FileOptions { optional Meta file_meta = 1088; } extend google.protobuf.MessageOptions { optional Meta message_meta = 1088; } extend google.protobuf.FieldOptions { optional Meta field_meta = 1088; } extend google.protobuf.EnumOptions { optional Meta enum_meta = 1088; } extend google.protobuf.EnumValueOptions { optional Meta enum_value_meta = 1088; }'],
-]);
-
-function includeLogicalProtoImports(files: readonly ProtoFile[]): ProtoFile[] {
-  const result = [...files];
-  const included = new Set(files.map((file) => file.sourceName.replaceAll('\\', '/')));
-  const pending = [...files];
-  while (pending.length > 0) {
-    const file = pending.pop()!;
-    for (const entry of file.imports) {
-      const path = entry.path.replaceAll('\\', '/');
-      const source = logicalProtoSources.get(path);
-      if (!source || included.has(path)) {continue;}
-      const imported = parseProto(source, path);
-      included.add(path); result.push(imported); pending.push(imported);
-    }
-  }
-  return result;
 }
 
 function protoRecord(value: unknown): Record<string, unknown> {
@@ -737,33 +713,6 @@ function protoSchemaTags(file: ProtoFile): SchemaTags[] {
   })));
 }
 
-function withoutSchemaTagOptions<T>(value: T): T {
-  if (value instanceof Uint8Array) {return value;}
-  if (Array.isArray(value)) {return value.map(withoutSchemaTagOptions) as T;}
-  if (typeof value !== 'object' || value === null) {return value;}
-  const object = value as Record<string, unknown>;
-  return Object.fromEntries(Object.entries(object).map(([key, child]) => {
-    if (key === 'imports' && Array.isArray(child)) {
-      const keepMetaImport = hasRetainedMetaOptions(object);
-      return [key, child.filter((entry) => !entry || typeof entry !== 'object' ||
-        (entry as { path?: unknown }).path !== protobufMetaImport || keepMetaImport).map(withoutSchemaTagOptions)];
-    }
-    if (key === 'options' && Array.isArray(child)) {
-      return [key, child.filter((entry) => !isSchemaTagOption(entry)).map(withoutSchemaTagOptions)];
-    }
-    return [key, withoutSchemaTagOptions(child)];
-  })) as T;
-}
-
-function hasRetainedMetaOptions(value: unknown): boolean {
-  if (Array.isArray(value)) {return value.some(hasRetainedMetaOptions);}
-  if (typeof value !== 'object' || value === null) {return false;}
-  const object = value as Record<string, unknown>;
-  const options = Array.isArray(object.options) ? object.options : [];
-  if (options.some((option) => option && typeof option === 'object' && 'name' in option &&
-    typeof option.name === 'string' && option.name.startsWith('(confluent.') && !isSchemaTagOption(option))) {return true;}
-  return Object.values(object).some(hasRetainedMetaOptions);
-}
 
 function sourceOffset(value: number | undefined): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined;
@@ -858,8 +807,11 @@ function ensureProtobufMetaImport(source: string): string {
 
 function referencedProtoFiles(references: readonly ResolvedSchemaReference[], main: ProtoFile): ProtoFile[] {
   const files = new Map<string, { file: ProtoFile; source: string }>();
+  const visited = new Set<ResolvedSchemaReference>();
   const visit = (entries: readonly ResolvedSchemaReference[]): void => {
     for (const reference of entries) {
+      if (visited.has(reference)) {continue;}
+      visited.add(reference);
       if (reference.schemaType !== 'PROTOBUF') {continue;}
       if (reference.name === protobufMetaImport) {continue;}
       visit(reference.references);
@@ -884,69 +836,80 @@ function referencedProtoFiles(references: readonly ResolvedSchemaReference[], ma
   return [...[...files.values()].map(({ file }) => file), main];
 }
 
-function fieldWireType(field: ProtoField): string {
-  const scalar = new Set(['double', 'float', 'int32', 'int64', 'uint32', 'uint64', 'sint32', 'sint64',
-    'fixed32', 'fixed64', 'sfixed32', 'sfixed64', 'bool', 'string', 'bytes']);
-  if (scalar.has(field.type)) {return field.type;}
-  return field.mapKeyType ? `map:${field.mapKeyType}:${field.type}` : `message:${field.type}`;
+function resolveProtoType(type: string, scope: string, schema: ParsedProto): string {
+  const absolute = type.replace(/^\./u, '');
+  if (type.startsWith('.')) {return absolute;}
+  let current = scope;
+  while (current) {
+    const candidate = `${current}.${absolute}`;
+    if (schema.messages.has(candidate) || schema.enums.has(candidate)) {return candidate;}
+    current = current.includes('.') ? current.slice(0, current.lastIndexOf('.')) : '';
+  }
+  return absolute;
 }
 
-function compareMessages(writer: ProtoMessage, reader: ProtoMessage, path: string, messages: string[], seen: Set<string>): boolean {
-  const pair = `${path}:${writer.name}->${reader.name}`;
-  if (seen.has(pair)) {return true;}
-  const nextSeen = new Set(seen).add(pair);
-  let compatible = true;
-  const writerByNumber = new Map(writer.fields.map((field) => [field.number, field]));
-  const readerByNumber = new Map(reader.fields.map((field) => [field.number, field]));
+function protoFieldKind(field: ProtoField, scope: string, schema: ParsedProto): string {
+  const kinds: Readonly<Record<string, string>> = {
+    int32: 'number', int64: 'number', uint32: 'number', uint64: 'number', bool: 'number',
+    sint32: 'signed', sint64: 'signed', string: 'string', bytes: 'string',
+    fixed32: 'fixed32', sfixed32: 'fixed32', fixed64: 'fixed64', sfixed64: 'fixed64',
+    float: 'float', double: 'double',
+  };
+  const named = resolveProtoType(field.type, scope, schema);
+  const kind = kinds[field.type] ?? (schema.enums.has(named) ? 'number' : `message:${named}`);
+  return field.mapKeyType ? `map:${kinds[field.mapKeyType] ?? field.mapKeyType}:${kind}` : kind;
+}
 
-  for (const [number, writerField] of writerByNumber) {
-    const readerField = readerByNumber.get(number);
-    if (!readerField) {continue;}
-    if (fieldWireType(writerField) !== fieldWireType(readerField)) {
-      messages.push(`${path}: field ${number} changes wire type from ${fieldWireType(writerField)} to ${fieldWireType(readerField)}`);
-      compatible = false;
+function compareMessages(writer: ProtoMessage, reader: ProtoMessage, path: string, messages: string[],
+  writerSchema: ParsedProto, readerSchema: ParsedProto, seen: Set<string>): void {
+  if (seen.has(path)) {return;}
+  seen.add(path);
+  const writerFields = new Map(writer.fields.map((field) => [field.number, field]));
+  const readerFields = new Map(reader.fields.map((field) => [field.number, field]));
+  const compareField = (original: ProtoField, updated: ProtoField): void => {
+    const before = protoFieldKind(original, path, writerSchema);
+    const after = protoFieldKind(updated, path, readerSchema);
+    if (before !== after) {messages.push(`${path}: field ${original.number} changes type from ${before} to ${after}`);}
+    if (before !== 'string' && !before.startsWith('message:') && original.label !== updated.label) {
+      messages.push(`${path}: label changes for field ${original.number}`);
     }
-    if (writerField.label !== readerField.label &&
-      (writerField.label === 'required' || readerField.label === 'required')) {
-      messages.push(`${path}: requiredness changes for field ${number}`);
-      compatible = false;
+    if (before === after) {
+      const name = resolveProtoType(original.type, path, writerSchema);
+      const updatedName = resolveProtoType(updated.type, path, readerSchema);
+      const originalMessage = writerSchema.messages.get(name);
+      const updatedMessage = readerSchema.messages.get(updatedName);
+      if (originalMessage && updatedMessage) {
+        compareMessages(originalMessage, updatedMessage, name, messages, writerSchema, readerSchema, seen);
+      }
     }
-    if (writerField.oneof !== readerField.oneof) {
-      messages.push(`${path}: oneof membership changes for field ${number}`);
-      compatible = false;
+  };
+  for (const [number, original] of writerFields) {
+    const updated = readerFields.get(number);
+    if (!original.oneof && updated && !updated.oneof) {compareField(original, updated);}
+    if (!original.oneof && !updated && original.label === 'required') {
+      messages.push(`${path}: required field ${number} was removed`);
     }
-  }
-
-  for (const [number, field] of writerByNumber) {
-    if (readerByNumber.has(number)) {continue;}
-    if (reader.reservedRanges.some((range) => number >= range.start && number <= range.end)) {continue;}
-    if (reader.reservedNames.includes(field.name)) {continue;}
-  }
-  for (const [number, field] of readerByNumber) {
-    if (writerByNumber.has(number)) {continue;}
-    if (field.label === 'required') {
-      messages.push(`${path}: new required field ${number} cannot be read from existing data`);
-      compatible = false;
-    }
-    if (writer.reservedRanges.some((range) => number >= range.start && number <= range.end) ||
-      writer.reservedNames.includes(field.name)) {
-      messages.push(`${path}: field ${number} reuses a reserved field number or name`);
-      compatible = false;
-    }
-    const sameName = writer.fields.find((candidate) => candidate.name === field.name);
-    if (sameName && sameName.number !== field.number) {
-      messages.push(`${path}: field '${field.name}' changes its field number`);
-      compatible = false;
+    if (original.oneof && reader.oneofs.some((group) => group.name === original.oneof)) {
+      if (!updated || updated.oneof !== original.oneof) {messages.push(`${path}: oneof field ${number} was removed`);}
+      else {compareField(original, updated);}
     }
   }
-
-  for (const [name, readerNested] of new Map(reader.messages.map((message) => [message.name, message]))) {
-    const writerNested = writer.messages.find((message) => message.name === name);
-    if (writerNested && !compareMessages(writerNested, readerNested, `${path}.${name}`, messages, nextSeen)) {
-      compatible = false;
+  for (const [number, updated] of readerFields) {
+    if (!updated.oneof && !writerFields.has(number) && updated.label === 'required') {
+      messages.push(`${path}: required field ${number} was added`);
     }
   }
-  return compatible;
+  for (const group of reader.oneofs) {
+    const moved = group.fields.filter((field) => writerFields.has(field.number) && !writerFields.get(field.number)?.oneof);
+    const existing = group.fields.some((field) => writerFields.get(field.number)?.oneof === group.name);
+    if (moved.length > 1 || moved.length === 1 && existing) {
+      messages.push(`${path}: multiple fields moved into oneof '${group.name}'`);
+    }
+    for (const field of group.fields) {
+      const original = writerFields.get(field.number);
+      if (original && original.oneof !== group.name) {compareField(original, field);}
+    }
+  }
 }
 
 export class ProtobufSchemaProvider implements SchemaProvider {
@@ -979,7 +942,7 @@ export class ProtobufSchemaProvider implements SchemaProvider {
     let files: readonly ProtoFile[];
     try {
       files = includeWellKnownImports(includeLogicalProtoImports(referencedProtoFiles(references, file)));
-      compileProtoFiles(files.map((entry) => withoutSchemaTagOptions(entry)));
+      compileProtoFiles(prepareProtoFiles(files.map((entry) => withoutSchemaTagOptions(entry))));
     } catch (cause) {
       throw invalidSchema(`Invalid Protocol Buffers schema: ${cause instanceof Error ? cause.message : String(cause)}`);
     }
@@ -1180,25 +1143,17 @@ export class ProtobufSchemaProvider implements SchemaProvider {
     const writerProto = writer.value as ParsedProto;
     const readerProto = reader.value as ParsedProto;
     const messages: string[] = [];
-    let isCompatible = true;
-    for (const [name, writerMessage] of writerProto.messages) {
-      const readerMessage = readerProto.messages.get(name);
-      if (readerMessage && !compareMessages(writerMessage, readerMessage, name, messages, new Set())) {
-        isCompatible = false;
-      }
+    if (writerProto.file.packageName !== readerProto.file.packageName) {messages.push('Protobuf package changed');}
+    const writerMessages = new Map<string, ProtoMessage>();
+    const readerMessages = new Map<string, ProtoMessage>();
+    collectDeclarations(writerProto.file.declarations, writerProto.file.packageName ?? '', writerMessages, new Map());
+    collectDeclarations(readerProto.file.declarations, readerProto.file.packageName ?? '', readerMessages, new Map());
+    const seen = new Set<string>();
+    for (const [name, original] of writerMessages) {
+      const updated = readerMessages.get(name);
+      if (!updated) {messages.push(`Protobuf message '${name}' was removed`);}
+      else {compareMessages(original, updated, name, messages, writerProto, readerProto, seen);}
     }
-    for (const [name, writerEnum] of writerProto.enums) {
-      const readerEnum = readerProto.enums.get(name);
-      if (!readerEnum) {continue;}
-      const readerValuesByNumber = new Map(readerEnum.values.map((value) => [value.number, value.name]));
-      for (const writerValue of writerEnum.values) {
-        const readerName = readerValuesByNumber.get(writerValue.number);
-        if (readerName !== undefined && readerName !== writerValue.name) {
-          messages.push(`${name}: enum number ${writerValue.number} changes from '${writerValue.name}' to '${readerName}'`);
-          isCompatible = false;
-        }
-      }
-    }
-    return { isCompatible, messages: isCompatible ? [] : messages };
+    return { isCompatible: messages.length === 0, messages };
   }
 }

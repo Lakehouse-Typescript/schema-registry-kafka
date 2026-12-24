@@ -9,8 +9,8 @@ and shared serialization helpers.
 Use Node.js 22.15 or later and a Kafka broker.
 
 ```sh
-npx schema-registry-kafka --listeners http://0.0.0.0:8081 \
-  --bootstrap-servers localhost:9092
+npx schema-registry-kafka --bootstrap-servers localhost:9092 \
+  --replication-factor 1
 ```
 
 For local development, start with an in-memory store.
@@ -47,9 +47,18 @@ console.log(decoded?.schemaId, decoded?.value);
 ```
 
 The decoder selects the schema ID carried by each record, including older versions.
+For a named context, pass the subject when decoding:
+
+```ts
+const decodedInContext = await serde.decode(bytes, { subject: ':sales:orders-value' });
+```
+
 Kafka tombstones pass through as `null`. Set `schemaType` to `JSON` or
 `PROTOBUF` for the other formats. For Protobuf, use the optional `messageName`
 to select a nested or non-first message.
+
+The listener defaults to loopback and new Kafka topics use three replicas.
+The example uses one replica for a single-broker local environment.
 
 The `schema-registry-kafka/serde` entry point also exports standalone datum and
 frame helpers. The payload prefix follows the

@@ -3,13 +3,15 @@ import { Ajv, type ValidateFunction } from 'ajv';
 import { Ajv2019 } from 'ajv/dist/2019.js';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
-import type { AvroSchema } from 'avro-type';
 import { compileProtoFiles, includeWellKnownImports, parseProto } from 'buffers-protocol/compiler';
-import { decodeMessage, encodeMessage, ExtensionSet } from 'buffers-protocol/runtime';
+import { decodeMessage, encodeMessage, ExtensionSet, resolveMessageDescriptor, unknownFieldsSymbol } from 'buffers-protocol/runtime';
 import type { ProtoFile, ProtoMessage, SchemaDescriptor } from 'buffers-protocol';
 import { compileAvroDatum, type AvroDatum } from './avro-datum.js';
 import { expandAvroReferences, type AvroReferenceDefinition } from './avro-references.js';
 import { protobufSourceToText } from './protobuf-source.js';
+import { includeLogicalProtoImports, prepareProtoFiles, withoutSchemaTagOptions } from './protobuf-imports.js';
+import { normalizeProtobufValue } from './protobuf-value.js';
+import { parseSchemaJson, stringifySchemaJson } from './schema-registry/schema/schema-json.js';
 import {
   decodeConfluentFrame, encodeConfluentFrame, readConfluentSchemaId, SchemaFrameError,
 } from './frame.js';
@@ -28,18 +30,23 @@ const draft06 = require('ajv/dist/refs/json-schema-draft-06.json') as object;
 const avroCache = new Map<string, AvroDatum>();
 const protoCache = new Map<string, CompiledProto>();
 const jsonCache = new Map<string, ValidateFunction>();
+const compiledSchemaCacheSize = 1024;
 
 function cached<T>(cache: Map<string, T>, key: string, create: () => T): T {
   const previous = cache.get(key);
-  if (previous !== undefined) return previous;
+  if (previous !== undefined) {
+    cache.delete(key);
+    cache.set(key, previous);
+    return previous;
+  }
   const value = create();
-  if (cache.size >= 256) cache.delete(cache.keys().next().value!);
+  if (cache.size >= compiledSchemaCacheSize) cache.delete(cache.keys().next().value!);
   cache.set(key, value);
   return value;
 }
 
 function avroDatum(schema: string): AvroDatum {
-  return cached(avroCache, schema, () => compileAvroDatum(JSON.parse(schema) as AvroSchema));
+  return cached(avroCache, schema, () => compileAvroDatum(parseSchemaJson(schema)));
 }
 
 export function validateAvroSchema(schema: string): void {
@@ -70,7 +77,8 @@ function compileProtobuf(source: string, references: Readonly<Record<string, str
     const root = parseProto(protobufSourceToText(source), 'schema.proto');
     const files: ProtoFile[] = [root];
     for (const [name, text] of Object.entries(references)) files.push(parseProto(protobufSourceToText(text), name));
-    const schema = compileProtoFiles(includeWellKnownImports(files));
+    const included = includeWellKnownImports(includeLogicalProtoImports(files));
+    const schema = compileProtoFiles(prepareProtoFiles(included.map((file) => withoutSchemaTagOptions(file))));
     const messages: ProtoMessageInfo[] = [];
     const collect = (declarations: readonly ProtoMessage[], prefix: string, parents: readonly number[]): void => {
       declarations.forEach((message, index) => {
@@ -94,7 +102,9 @@ export function encodeProtobufDatum(
     ? compiled.messages.find((item) => item.name === messageName.replace(/^\./u, ''))
     : compiled.messages[0];
   if (!message) throw new Error('Protobuf message not found: ' + String(messageName));
-  return { payload: encodeMessage(compiled.schema, message.name, value), indexes: message.indexes };
+  const descriptor = resolveMessageDescriptor(compiled.schema, message.name);
+  const normalized = normalizeProtobufValue(compiled.schema, descriptor, value);
+  return { payload: encodeMessage(compiled.schema, descriptor, normalized), indexes: message.indexes };
 }
 
 export function decodeProtobufDatum(
@@ -115,10 +125,13 @@ function plainProtobufValue(value: unknown): unknown {
   if (typeof value !== 'object' || value === null) return value;
   const prototype = Object.getPrototypeOf(value) as unknown;
   if (prototype !== null && prototype !== Object.prototype) return value;
-  return Object.fromEntries(Object.entries(value).flatMap(([key, entry]) =>
+  const result = Object.fromEntries(Object.entries(value).flatMap(([key, entry]) =>
     key === '$extensions' && entry instanceof ExtensionSet && entry.size === 0
       ? [] : [[key, plainProtobufValue(entry)]],
   ));
+  const unknown = (value as { [unknownFieldsSymbol]?: readonly Uint8Array[] })[unknownFieldsSymbol];
+  if (unknown) {Object.defineProperty(result, unknownFieldsSymbol, { value: unknown });}
+  return result;
 }
 
 function jsonValidator(source: string, references: Readonly<Record<string, string>>): ValidateFunction {
@@ -164,12 +177,22 @@ interface LoadedSchema {
   readonly rawBytes: boolean;
 }
 
+export interface SchemaRegistrySerdeOptions {
+  cacheSize?: number;
+}
+
 /** Register and decode Confluent framed messages using the schema ID in each message. */
 export class SchemaRegistrySerde {
   private readonly registrations = new Map<string, Promise<number>>();
-  private readonly schemas = new Map<number, Promise<LoadedSchema>>();
+  private readonly schemas = new Map<string, Promise<LoadedSchema>>();
+  private readonly cacheSize: number;
 
-  constructor(private readonly client: RegistryAccess) {}
+  constructor(private readonly client: RegistryAccess, options: SchemaRegistrySerdeOptions = {}) {
+    this.cacheSize = options.cacheSize ?? 1024;
+    if (!Number.isSafeInteger(this.cacheSize) || this.cacheSize < 1) {
+      throw new RangeError('Serde cacheSize must be a positive integer');
+    }
+  }
 
   async encode(
     subject: string, request: RegisterSchemaRequest, value: unknown, options: { messageName?: string } = {},
@@ -179,12 +202,12 @@ export class SchemaRegistrySerde {
     let registration = this.registrations.get(key);
     if (!registration) {
       registration = this.client.registerSchema(subject, request).then(({ id }) => id);
-      if (this.registrations.size >= 256) this.registrations.delete(this.registrations.keys().next().value!);
+      if (this.registrations.size >= this.cacheSize) this.registrations.delete(this.registrations.keys().next().value!);
       this.registrations.set(key, registration);
       void registration.catch(() => this.registrations.delete(key));
     }
     const id = await registration;
-    const schema = await this.load(id);
+    const schema = await this.load(id, subject);
     if (schema.rawBytes) {
       if (!(value instanceof Uint8Array)) throw new Error('Avro bytes must be a Uint8Array');
       return encodeConfluentFrame(id, value);
@@ -202,14 +225,14 @@ export class SchemaRegistrySerde {
     return encodeConfluentFrame(id, payload);
   }
 
-  async decode(bytes: Uint8Array | null): Promise<{
+  async decode(bytes: Uint8Array | null, options: { subject?: string } = {}): Promise<{
     schemaId: number; schemaType: SchemaType; value: unknown; messageName?: string;
   } | null> {
     if (bytes === null) return null;
     const id = readConfluentSchemaId(bytes);
-    const schema = await this.load(id);
+    const schema = await this.load(id, options.subject);
     const frame = decodeConfluentFrame(bytes, schema.type === 'PROTOBUF');
-    if (schema.rawBytes) return { schemaId: id, schemaType: schema.type, value: frame.payload };
+    if (schema.rawBytes) return { schemaId: id, schemaType: schema.type, value: new Uint8Array(frame.payload) };
     if (schema.type === 'PROTOBUF') {
       const decoded = decodeProtobufDatum(schema.source, frame.payload, frame.indexes!, schema.references);
       return { schemaId: id, schemaType: schema.type, ...decoded };
@@ -220,37 +243,47 @@ export class SchemaRegistrySerde {
     return { schemaId: id, schemaType: schema.type, value };
   }
 
-  private load(id: number): Promise<LoadedSchema> {
-    let pending = this.schemas.get(id);
+  private load(id: number, subject?: string): Promise<LoadedSchema> {
+    const context = subject?.match(/^:([^:]*):/u)?.[1] ?? '.';
+    const key = JSON.stringify([context === '' ? '.' : context, id]);
+    let pending = this.schemas.get(key);
     if (!pending) {
-      pending = this.client.getSchemaById(id).then((response) => this.resolve(response));
-      if (this.schemas.size >= 256) this.schemas.delete(this.schemas.keys().next().value!);
-      this.schemas.set(id, pending);
-      void pending.catch(() => this.schemas.delete(id));
+      pending = this.client.getSchemaById(id, subject === undefined ? {} : { subject })
+        .then((response) => this.resolve(response, subject));
+      if (this.schemas.size >= this.cacheSize) this.schemas.delete(this.schemas.keys().next().value!);
+      this.schemas.set(key, pending);
+      const current = pending;
+      void pending.catch(() => { if (this.schemas.get(key) === current) this.schemas.delete(key); });
+    } else {
+      this.schemas.delete(key);
+      this.schemas.set(key, pending);
     }
     return pending;
   }
 
-  private async resolve(response: SchemaLookupResponse): Promise<LoadedSchema> {
+  private async resolve(response: SchemaLookupResponse, subject?: string): Promise<LoadedSchema> {
     const type = response.schemaType ?? 'AVRO';
     const references: Record<string, string> = Object.create(null) as Record<string, string>;
     const seen = new Set<string>();
     const definitions: AvroReferenceDefinition[] = [];
-    const visit = async (entries: readonly SchemaReference[]): Promise<void> => {
+    const visit = async (entries: readonly SchemaReference[], parent?: string): Promise<void> => {
       for (const reference of entries) {
-        const key = JSON.stringify([reference.name, reference.subject, reference.version]);
+        const context = parent?.match(/^:([^:]+):/u)?.[1];
+        const qualified = context && context !== '.' && !reference.subject.startsWith(':')
+          ? `:${context}:${reference.subject}` : reference.subject;
+        const key = JSON.stringify([reference.name, qualified, reference.version]);
         if (seen.has(key)) continue;
         seen.add(key);
-        const resolved = await this.client.getVersion(reference.subject, reference.version);
+        const resolved = await this.client.getVersion(qualified, reference.version);
         if ((resolved.schemaType ?? 'AVRO') !== type) throw new Error('Schema reference type differs: ' + reference.name);
         references[reference.name] = resolved.schema;
-        if (type === 'AVRO') definitions.push({ name: reference.name, schema: JSON.parse(resolved.schema) as unknown });
-        await visit(resolved.references ?? []);
+        if (type === 'AVRO') definitions.push({ name: reference.name, schema: parseSchemaJson(resolved.schema) });
+        await visit(resolved.references ?? [], qualified);
       }
     };
-    await visit(response.references ?? []);
+    await visit(response.references ?? [], subject);
     const source = type === 'AVRO' && definitions.length
-      ? JSON.stringify(expandAvroReferences(JSON.parse(response.schema) as unknown, definitions))
+      ? stringifySchemaJson(expandAvroReferences(parseSchemaJson(response.schema), definitions))
       : response.schema;
     const avroSchema: unknown = type === 'AVRO' ? JSON.parse(source) : undefined;
     const rawBytes = avroSchema === 'bytes' ||

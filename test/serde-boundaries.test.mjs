@@ -33,7 +33,7 @@ test('serializer caches evict old entries and retry failed registry requests', a
     },
     async getVersion() { throw new Error('unexpected reference'); },
   };
-  const serde = new SchemaRegistrySerde(client);
+  const serde = new SchemaRegistrySerde(client, { cacheSize: 256 });
   const request = { schema: '"string"' };
   await assert.rejects(serde.encode('first', request, 'a'), /registration failed/u);
   await assert.rejects(serde.encode('first', request, 'a'), /lookup failed/u);

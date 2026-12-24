@@ -1,10 +1,18 @@
 import { createRegistryState, type RegistryState } from '../domain/types.js';
 
 export interface RegistryStore {
+  isReady?(): boolean;
   read<T>(operation: (state: Readonly<RegistryState>) => T | Promise<T>): Promise<T>;
+  /** @internal */
+  readProjected?<T>(operation: (state: Readonly<RegistryState>) => T): Promise<T>;
   transact<T>(operation: (draft: RegistryState) => T | Promise<T>): Promise<T>;
   getKafkaClusterId?(): Promise<string | undefined>;
   close(): Promise<void>;
+}
+
+/** @internal */
+export function readRegistry<T>(store: RegistryStore, operation: (state: Readonly<RegistryState>) => T): Promise<T> {
+  return store.readProjected ? store.readProjected(operation) : store.read(operation);
 }
 
 export class InMemoryRegistryStore implements RegistryStore {
@@ -18,6 +26,11 @@ export class InMemoryRegistryStore implements RegistryStore {
   async read<T>(operation: (state: Readonly<RegistryState>) => T | Promise<T>): Promise<T> {
     const snapshot = await this.withLock(() => structuredClone(this.state));
     return operation(snapshot);
+  }
+
+  /** @internal */
+  async readProjected<T>(operation: (state: Readonly<RegistryState>) => T): Promise<T> {
+    return this.withLock(() => structuredClone(operation(this.state)));
   }
 
   async transact<T>(operation: (draft: RegistryState) => T | Promise<T>): Promise<T> {

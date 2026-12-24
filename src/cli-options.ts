@@ -4,11 +4,11 @@ export const cliHelp = `Usage
   schema-registry-kafka [options]
 
 Options
-  --listeners <url>             HTTP or HTTPS listener (default http://0.0.0.0:8081)
+  --listeners <url>             HTTP or HTTPS listener (default http://127.0.0.1:8081)
   --bootstrap-servers <list>    Kafka brokers, separated by commas
   --storage <kafka|memory>      Storage backend (default kafka)
   --topic <name>                Kafka registry topic
-  --replication-factor <n>      Topic replication factor (default 1)
+  --replication-factor <n>      Topic replication factor (default 3)
   --help                        Show this help
 
 Environment variables beginning with SCHEMA_REGISTRY_ configure authentication,
@@ -38,11 +38,11 @@ export function parseCliOptions(args: string[], env: NodeJS.ProcessEnv): {
   });
   const storage = values.storage ?? env['SCHEMA_REGISTRY_STORAGE'] ?? 'kafka';
   if (storage !== 'kafka' && storage !== 'memory') throw new Error('Storage must be kafka or memory');
-  const replicationFactor = Number(values['replication-factor'] ?? env['SCHEMA_REGISTRY_KAFKA_REPLICATION_FACTOR'] ?? 1);
+  const replicationFactor = Number(values['replication-factor'] ?? env['SCHEMA_REGISTRY_KAFKA_REPLICATION_FACTOR'] ?? 3);
   if (!Number.isSafeInteger(replicationFactor) || replicationFactor < 1) {
     throw new Error('Replication factor must be a positive integer');
   }
-  let host = env['SCHEMA_REGISTRY_HOST'] ?? '0.0.0.0';
+  let host = env['SCHEMA_REGISTRY_HOST'] ?? '127.0.0.1';
   let port = Number(env['SCHEMA_REGISTRY_PORT'] ?? 8081);
   let scheme: 'http' | 'https' | undefined;
   if (values.listeners !== undefined) {

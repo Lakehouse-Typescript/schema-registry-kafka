@@ -79,8 +79,8 @@ test('Avro normalization retains properties and follows Java field and name orde
     '{"aliases":["a","z"],"type":{"foo":"bar","type":"string"},"name":"y","order":"ascending"}]}';
   const canonical = provider.parse(source, true).canonical;
   assert.equal(canonical, '{"name":"a.R","type":"record","fields":[' +
-    '{"name":"x","type":"long","order":"ASCENDING","default":9223372036854775807},' +
-    '{"name":"y","type":{"type":"string","foo":"bar"},"order":"ASCENDING","aliases":["a","z"]}' +
+    '{"name":"x","type":"long","default":9223372036854775807},' +
+    '{"name":"y","type":{"type":"string","foo":"bar"},"aliases":["a","z"]}' +
     '],"doc":"hello","aliases":["a.B","a.Z"]}');
   assert.equal(provider.parse(equivalent, true).canonical, canonical);
   assert.equal(provider.parse(canonical, true).canonical, canonical);
@@ -100,8 +100,8 @@ test('Avro normalization qualifies nested references and resolved formatting pre
     '{"name":"again","type":"Inner","doc":"Inner"}]}';
   const parsed = provider.parse(source, true);
   assert.equal(parsed.canonical, '{"name":"x.Outer","type":"record","fields":[' +
-    '{"name":"inner","type":{"name":"x.Inner","type":"record","fields":[{"name":"a","type":"int","order":"ASCENDING"}],' +
-    '"aliases":["x.Old"]},"order":"ASCENDING"},{"name":"again","type":"x.Inner","order":"ASCENDING","doc":"Inner"}]}');
+    '{"name":"inner","type":{"name":"x.Inner","type":"record","fields":[{"name":"a","type":"int"}],' +
+    '"aliases":["x.Old"]}},{"name":"again","type":"x.Inner","doc":"Inner"}]}');
   const resolved = JSON.parse(provider.formatSchema(parsed, 'RESOLVED'));
   assert.equal(resolved.fields[1].doc, 'Inner');
   assert.equal(resolved.fields[1].type, 'x.Inner');

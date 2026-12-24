@@ -39,9 +39,9 @@ function definitionName(node: AvroObject, namespace: string): string | undefined
   return fullName(node.name, nodeNamespace);
 }
 
-function collectNames(schema: AvroSchema, namespace = '', names = new Map<string, AvroObject>()): Map<string, AvroObject> {
+function collectNames(schema: AvroSchema, namespace = '', names = new Map<string, AvroObject>(), strict = false): Map<string, AvroObject> {
   if (Array.isArray(schema)) {
-    for (const branch of schema) {collectNames(branch, namespace, names);}
+    for (const branch of schema) {collectNames(branch, namespace, names, strict);}
     return names;
   }
   const node = object(schema);
@@ -51,6 +51,7 @@ function collectNames(schema: AvroSchema, namespace = '', names = new Map<string
   if (typeof type === 'string' && ['record', 'error', 'enum', 'fixed'].includes(type)) {
     const name = definitionName(node, namespace);
     if (name) {
+      if (strict && names.has(name) && names.get(name) !== node) {throw invalidSchema(`Duplicate Avro name '${name}'`);}
       names.set(name, node);
       const dot = name.lastIndexOf('.');
       childNamespace = dot < 0 ? '' : name.slice(0, dot);
@@ -59,14 +60,14 @@ function collectNames(schema: AvroSchema, namespace = '', names = new Map<string
   if (type === 'record' || type === 'error') {
     for (const field of Array.isArray(node.fields) ? node.fields : []) {
       const fieldNode = object(field);
-      if (fieldNode && isAvroSchema(fieldNode.type)) {collectNames(fieldNode.type, childNamespace, names);}
+      if (fieldNode && isAvroSchema(fieldNode.type)) {collectNames(fieldNode.type, childNamespace, names, strict);}
     }
   } else if (type === 'array' && isAvroSchema(node.items)) {
-    collectNames(node.items, childNamespace, names);
+    collectNames(node.items, childNamespace, names, strict);
   } else if (type === 'map' && isAvroSchema(node.values)) {
-    collectNames(node.values, childNamespace, names);
+    collectNames(node.values, childNamespace, names, strict);
   } else if (isAvroSchema(type)) {
-    collectNames(type, childNamespace, names);
+    collectNames(type, childNamespace, names, strict);
   }
   return names;
 }
@@ -549,7 +550,7 @@ function validateFiniteAvroValue(schema: AvroSchema, references: readonly Resolv
 }
 
 function validateAvro(schema: AvroSchema, names = new Map<string, AvroObject>(), validateAsNew = true): void {
-  collectNames(schema, '', names);
+  collectNames(schema, '', names, true);
   const visit = (value: AvroSchema, namespace: string): void => {
     if (typeof value === 'string') {
       if (!primitives.has(value) && !names.has(fullName(value, namespace))) {
@@ -683,8 +684,10 @@ function normalizeAvroField(field: AvroObject, namespace: string, names: Set<str
   const entries: [string, unknown][] = [
     ['name', field.name],
     ['type', normalizeAvroSchema(field.type as AvroSchema, namespace, names)],
-    ['order', typeof field.order === 'string' ? field.order.toUpperCase() : 'ASCENDING'],
   ];
+  if (typeof field.order === 'string' && field.order.toLowerCase() !== 'ascending') {
+    entries.push(['order', field.order.toLowerCase()]);
+  }
   if (typeof field.doc === 'string') {entries.push(['doc', field.doc]);}
   const fieldAliases = aliases(field);
   if (fieldAliases.length) {entries.push(['aliases', [...new Set(fieldAliases)].sort()]);}
@@ -913,7 +916,7 @@ function nameMatches(writer: AvroSchema, reader: AvroSchema, writerNs: string, r
   const writerInfo = namedType(writer, writerNs);
   const readerInfo = namedType(reader, readerNs);
   if (!writerInfo.name || !readerInfo.name) {return false;}
-  return writerInfo.name === readerInfo.name || aliases(object(reader) ?? {}).some((alias) =>
+  return writerInfo.name.split('.').at(-1) === readerInfo.name.split('.').at(-1) || aliases(object(reader) ?? {}).some((alias) =>
     fullName(alias, readerInfo.namespace) === writerInfo.name);
 }
 

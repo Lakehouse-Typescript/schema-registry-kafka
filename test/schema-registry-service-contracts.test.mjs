@@ -22,7 +22,7 @@ test('registry lookups report the requested subject, version and schema boundari
   await assert.rejects(service.getLatestWithMetadata('missing'), registryError(404, 40401));
   await assert.rejects(service.getLatestWithMetadata('orders', { owner: 'other' }), registryError(404, 40403));
   await assert.rejects(service.getVersion('orders', 2), registryError(404, 40402));
-  await assert.rejects(service.getSchema(registered.id, 'other'), registryError(404, 40403));
+  assert.equal((await service.getSchema(registered.id, 'other')).id, registered.id);
   await assert.rejects(service.getSchemaByGuid('missing'), registryError(404, 40403));
   await assert.rejects(service.getIdsByGuid('missing'), registryError(404, 40403));
   await assert.rejects(service.getVersionsById(999), registryError(404, 40403));

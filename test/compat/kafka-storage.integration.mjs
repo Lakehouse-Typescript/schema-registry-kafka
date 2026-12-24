@@ -23,7 +23,7 @@ test('registry instances share committed schemas and recover from Kafka', {
     }
   });
   const open = async () => {
-    const store = await KafkaRegistryStore.connect({ brokers, topic, startupTimeoutMs: 60_000 });
+    const store = await KafkaRegistryStore.connect({ brokers, topic, replicationFactor: 1, startupTimeoutMs: 60_000 });
     stores.push(store);
     return new SchemaRegistryService({ store });
   };

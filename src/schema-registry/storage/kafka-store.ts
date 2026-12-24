@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { KafkaClient, type KafkaClientOptions } from 'kafka-platform/client';
+import { KafkaClient, KafkaTransportError, type KafkaClientOptions } from 'kafka-platform/client';
+import { defaultRegistryLogger, type RegistryLogger } from '../diagnostics.js';
+import { SchemaRegistryError } from '../domain/errors.js';
 import { createRegistryState, type RegistryState } from '../domain/types.js';
 import { schemaGuid } from '../schema/identity.js';
 import { upgradeLegacyProtobufSchema } from '../schema/protobuf.js';
@@ -8,6 +10,8 @@ import {
   applyRegistryRecord,
   diffRegistryState,
   isNoopRecordKey,
+  InvalidRegistryKeyError,
+  InvalidRegistryRecordError,
   recordsForRegistryState,
   type KafkaRegistryRecord,
 } from './kafka-format.js';
@@ -22,7 +26,19 @@ export interface KafkaRegistryStoreOptions {
   readConsistency?: 'committed' | 'local';
   kafkaClientOptions?: Omit<KafkaClientOptions, 'brokers' | 'clientId' | 'transactionalId' | 'idempotent'>;
   startupTimeoutMs?: number;
+  bootstrapRetry?: {
+    maxAttempts?: number;
+    initialDelayMs?: number;
+    maxDelayMs?: number;
+    jitter?: boolean;
+  };
+  logger?: RegistryLogger;
+  replayPolicy?: 'skip-invalid' | 'strict';
 }
+
+class RegistryReplayError extends Error {}
+class RetryableCommitError extends Error {}
+class RegistryBarrierTimeoutError extends Error {}
 
 export class KafkaRegistryStore implements RegistryStore {
   private readonly brokers: readonly string[];
@@ -34,9 +50,12 @@ export class KafkaRegistryStore implements RegistryStore {
   private readonly startupTimeoutMs: number;
   private readonly instanceId = randomUUID();
   private readonly kafkaClientOptions: KafkaRegistryStoreOptions['kafkaClientOptions'];
-  private readonly readerClient: KafkaClient;
-  private readonly barrierClient: KafkaClient;
-  private readonly consumer: ReturnType<KafkaClient['consumer']>;
+  private readonly clientId: string;
+  private readonly logger: RegistryLogger;
+  private readonly replayPolicy: 'skip-invalid' | 'strict';
+  private readerClient!: KafkaClient;
+  private barrierClient!: KafkaClient;
+  private consumer!: ReturnType<KafkaClient['consumer']>;
   private producer: KafkaClient | undefined;
   private readonly offsetWaiters = new Map<number, Array<{
     offset: number;
@@ -51,13 +70,18 @@ export class KafkaRegistryStore implements RegistryStore {
   private kafkaClusterId: string | undefined;
   private consumerError: unknown;
   private consumerTask: Promise<void> | undefined;
+  private consumerGeneration = 0;
+  private recoveryTask: Promise<void> | undefined;
+  private pendingReadBarrier: Promise<void> | undefined;
+  private pendingWrite: { partition: number; offset: number; observed: boolean } | undefined;
+  private replayFailed = false;
   private registryRecordCount = 0;
 
   private constructor(options: KafkaRegistryStoreOptions) {
     this.brokers = [...options.brokers];
     this.topic = options.topic ?? '_schema_registry_kafka_schemas';
     this.legacyTopic = options.legacyTopic ?? '__schema_registry_typescript';
-    this.replicationFactor = options.replicationFactor ?? 1;
+    this.replicationFactor = options.replicationFactor ?? 3;
     this.transactionalId = options.transactionalId ?? `schema-registry-${this.topic}`;
     this.readConsistency = options.readConsistency ?? 'committed';
     if (this.readConsistency !== 'committed' && this.readConsistency !== 'local') {
@@ -65,19 +89,28 @@ export class KafkaRegistryStore implements RegistryStore {
     }
     this.startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
     this.kafkaClientOptions = options.kafkaClientOptions;
-    const clientId = options.clientId ?? 'schema-registry-typescript';
+    this.clientId = options.clientId ?? 'schema-registry-typescript';
+    this.logger = options.logger ?? defaultRegistryLogger;
+    this.replayPolicy = options.replayPolicy ?? 'skip-invalid';
+    if (this.replayPolicy !== 'skip-invalid' && this.replayPolicy !== 'strict') {
+      throw new Error('Kafka Registry Store replayPolicy must be skip-invalid or strict');
+    }
+    this.createClients();
+  }
+
+  private createClients(): void {
     const clientOptions = { ...this.kafkaClientOptions, brokers: this.brokers };
-    this.readerClient = new KafkaClient({ ...clientOptions, clientId: `${clientId}-reader` });
+    this.readerClient = new KafkaClient({ ...clientOptions, clientId: `${this.clientId}-reader` });
     this.barrierClient = new KafkaClient({
       ...clientOptions,
-      clientId: `${clientId}-barrier`,
+      clientId: `${this.clientId}-barrier`,
       idempotent: true,
       lingerMs: 0,
     });
     this.consumer = this.readerClient.consumer({
-      groupId: `schema-registry-state-${this.instanceId}`,
       autoOffsetReset: 'earliest',
       isolationLevel: 'read_committed',
+      enableAutoCommit: false,
     });
   }
 
@@ -85,7 +118,7 @@ export class KafkaRegistryStore implements RegistryStore {
     if (options.brokers.length === 0) {throw new Error('Kafka Registry Store requires at least one broker');}
     const store = new KafkaRegistryStore(options);
     try {
-      await store.initialize();
+      await store.initialize(options.bootstrapRetry);
       return store;
     } catch (error) {
       await store.closeClients();
@@ -94,17 +127,38 @@ export class KafkaRegistryStore implements RegistryStore {
   }
 
   async read<T>(operation: (state: Readonly<RegistryState>) => T | Promise<T>): Promise<T> {
-    await this.ensureConnected();
-    const snapshot = await this.withLock(async () => {
-      if (this.readConsistency === 'committed') {await this.synchronizeState();}
-      return structuredClone(this.state);
-    });
+    const snapshot = await this.readState((state) => structuredClone(state));
     return operation(snapshot);
+  }
+
+  /** @internal */
+  async readProjected<T>(operation: (state: Readonly<RegistryState>) => T): Promise<T> {
+    return this.readState((state) => structuredClone(operation(state)));
+  }
+
+  private async readState<T>(operation: (state: Readonly<RegistryState>) => T): Promise<T> {
+    await this.ensureConnected();
+    if (this.readConsistency === 'committed') {
+      if (!this.pendingReadBarrier) {
+        const barrier = this.withLock(async () => {
+          this.pendingReadBarrier = undefined;
+          this.assertConnected();
+          await this.synchronizeState();
+        });
+        this.pendingReadBarrier = barrier;
+      }
+      await this.pendingReadBarrier;
+    }
+    return this.withLock(() => {
+      this.assertConnected();
+      return operation(this.state);
+    });
   }
 
   async transact<T>(operation: (draft: RegistryState) => T | Promise<T>): Promise<T> {
     await this.ensureConnected();
     return this.withLock(async () => {
+      this.assertConnected();
       for (let attempt = 0; ; attempt += 1) {
         try {
           await this.acquireWriter();
@@ -118,10 +172,9 @@ export class KafkaRegistryStore implements RegistryStore {
           }
           return result;
         } catch (error) {
-          if (!isProducerFenced(error) || attempt >= 7) {throw error;}
-          await delay(10 + Math.floor(Math.random() * 40) + attempt * 15);
-        } finally {
           this.releaseWriter();
+          if (!isProducerFenced(error) || attempt >= 31) {throw error;}
+          await delay(writerRetryDelay(attempt));
         }
       }
     });
@@ -131,18 +184,39 @@ export class KafkaRegistryStore implements RegistryStore {
     if (this.closing) {return;}
     this.closing = true;
     this.connected = false;
+    this.rejectOffsetWaiters(new Error('Kafka Registry Store is closed'));
     await this.closeClients();
+    await this.recoveryTask?.catch(() => undefined);
   }
 
   async getKafkaClusterId(): Promise<string | undefined> {
     return this.kafkaClusterId;
   }
 
-  private async initialize(): Promise<void> {
+  private async initialize(retry: KafkaRegistryStoreOptions['bootstrapRetry']): Promise<void> {
     if (this.topic === this.legacyTopic) {
       throw new Error(`Kafka Schema Registry topic '${this.topic}' is a legacy snapshot topic; choose a standard topic and set legacyTopic to migrate it`);
     }
-    await this.readerClient.connect();
+    const { maxAttempts = 1, initialDelayMs = 250, maxDelayMs = 5000, jitter = true } = retry ?? {};
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 ||
+      !Number.isSafeInteger(initialDelayMs) || initialDelayMs < 0 ||
+      !Number.isSafeInteger(maxDelayMs) || maxDelayMs < initialDelayMs || maxDelayMs > 2_147_483_647 ||
+      typeof jitter !== 'boolean') {
+      throw new Error('Invalid Kafka bootstrapRetry attempts, delays or jitter');
+    }
+    let backoff = initialDelayMs;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.readerClient.connect();
+        break;
+      } catch (error) {
+        if (!(error instanceof KafkaTransportError) || attempt >= maxAttempts) {throw error;}
+        const wait = jitter ? Math.floor(Math.random() * (backoff + 1)) : backoff;
+        this.logger({ level: 'warn', message: `Kafka bootstrap attempt ${attempt}/${maxAttempts} failed, retrying in ${wait}ms`, error });
+        await delay(wait);
+        backoff = Math.min(maxDelayMs, backoff * 2);
+      }
+    }
     const createResult = await this.readerClient.admin.topics.createTopics({
       topics: [{
         name: this.topic,
@@ -166,8 +240,9 @@ export class KafkaRegistryStore implements RegistryStore {
       throw new Error(`Kafka Registry topic '${this.topic}' must have exactly one partition`);
     }
 
-    this.consumer.subscribe([this.topic]);
-    this.consumerTask = this.consumeRecords();
+    // Each instance rebuilds its own state from the beginning of this partition.
+    await this.consumer.assign([{ topic: this.topic, partition: 0 }]);
+    this.startConsumer();
     await this.barrierClient.connect();
     await this.synchronizeState();
     if (this.registryRecordCount === 0) {
@@ -192,37 +267,123 @@ export class KafkaRegistryStore implements RegistryStore {
     throw new Error(`Timed out waiting for Kafka Schema Registry topic '${this.topic}'`);
   }
 
-  private async consumeRecords(): Promise<void> {
-    try {
-      while (!this.closing) {
-        const records = await this.consumer.poll();
+  private startConsumer(): void {
+    const generation = ++this.consumerGeneration;
+    this.consumerTask = this.consumeRecords(this.consumer, generation).catch((error: unknown) => {
+      if (this.closing || generation !== this.consumerGeneration) {return;}
+      this.consumerError = error;
+      this.rejectOffsetWaiters(error);
+      if (error instanceof RegistryReplayError) {
+        this.replayFailed = true;
+        this.logger({ level: 'error', message: 'Kafka Schema Registry replay stopped', error });
+      } else {
+        this.scheduleRecovery(error);
+      }
+    });
+  }
+
+  private async consumeRecords(consumer: ReturnType<KafkaClient['consumer']>, generation: number): Promise<void> {
+      while (!this.closing && generation === this.consumerGeneration) {
+        const records = await consumer.poll();
+        if (generation !== this.consumerGeneration) {return;}
         if (records.length === 0) {continue;}
         let nextState: RegistryState | undefined;
         for (const record of records) {
           const key = record.key === null ? undefined : Buffer.from(record.key).toString('utf8');
           if (key && !isNoopRecordKey(key)) {
-            this.registryRecordCount += 1;
             nextState ??= structuredClone(this.state);
-            applyRegistryRecord(
-              nextState,
-              key,
-              record.value === null ? undefined : Buffer.from(record.value).toString('utf8'),
-              record.timestamp.toString(),
-            );
+            try {
+              applyRegistryRecord(nextState, key,
+                record.value === null ? undefined : Buffer.from(record.value).toString('utf8'),
+                record.timestamp.toString(), { strict: true });
+              this.registryRecordCount += 1;
+            } catch (cause) {
+              if (this.replayPolicy === 'skip-invalid' &&
+                (cause instanceof InvalidRegistryKeyError || cause instanceof InvalidRegistryRecordError)) {
+                this.logger({ level: 'warn', message: `Skipping invalid Kafka Schema Registry record at partition ${record.partition}, offset ${record.offset}`, error: cause });
+                continue;
+              }
+              throw new RegistryReplayError(
+                `Invalid Kafka Schema Registry record at partition ${record.partition}, offset ${record.offset}`, { cause },
+              );
+            }
           }
         }
+        const offsets = records.map((record) => {
+          try {return { partition: record.partition, offset: safeOffset(record.offset) };}
+          catch (cause) {
+            throw new RegistryReplayError('Invalid Kafka Schema Registry offset: ' +
+              (cause instanceof Error ? cause.message : String(cause)), { cause });
+          }
+        });
         if (nextState) {this.state = nextState;}
-        for (const record of records) {this.markOffsetConsumed(record.partition, safeOffset(record.offset));}
+        for (const record of offsets) {this.markOffsetConsumed(record.partition, record.offset);}
       }
-    } catch (error) {
-      if (this.closing) {return;}
-      this.consumerError = error;
-      this.rejectOffsetWaiters(error);
+  }
+
+  private scheduleRecovery(error: unknown): void {
+    if (!this.connected || this.closing || this.replayFailed || this.recoveryTask) {return;}
+    this.consumerError = error;
+    this.rejectOffsetWaiters(error);
+    this.logger({ level: 'warn', message: 'Kafka Schema Registry connection lost, recovering', error });
+    const task = this.withLock(() => this.recover());
+    this.recoveryTask = task;
+    void task.then(() => {
+      if (this.recoveryTask === task) {
+        this.recoveryTask = undefined;
+        if (!this.closing && !this.replayFailed && !this.consumerError) {
+          this.logger({ level: 'warn', message: 'Kafka Schema Registry connection restored' });
+        }
+      }
+    }, (cause: unknown) => {
+      this.consumerError = cause;
+      if (this.recoveryTask === task) {this.recoveryTask = undefined;}
+      this.logger({ level: 'error', message: 'Kafka Schema Registry recovery stopped', error: cause });
+    });
+  }
+
+  private async recover(): Promise<void> {
+    this.releaseWriter();
+    await this.closeConnection();
+    let attempt = 0;
+    while (!this.closing && !this.replayFailed) {
+      try {
+        this.createClients();
+        await this.readerClient.connect();
+        await this.waitForTopicReady();
+        await this.barrierClient.connect();
+        if (this.closing) {await this.closeConnection(); return;}
+        this.state = createRegistryState();
+        this.lastConsumedOffsets.clear();
+        this.registryRecordCount = 0;
+        this.consumerError = undefined;
+        await this.consumer.assign([{ topic: this.topic, partition: 0 }]);
+        this.startConsumer();
+        await this.synchronizeState();
+        if (this.consumerError) {throw this.consumerError;}
+        return;
+      } catch (error) {
+        this.consumerError = error;
+        await this.closeConnection();
+        if (this.closing || this.replayFailed) {return;}
+        const delayMs = Math.min(5000, 100 * 2 ** Math.min(attempt++, 6));
+        this.logger({ level: 'warn', message: `Kafka Schema Registry recovery retry in ${delayMs}ms`, error });
+        await delay(delayMs);
+      }
     }
   }
 
+  private async closeConnection(): Promise<void> {
+    this.consumerGeneration += 1;
+    await this.consumer.close().catch(() => undefined);
+    this.barrierClient.disconnect();
+    this.readerClient.disconnect();
+    await this.consumerTask?.catch(() => undefined);
+    this.consumerTask = undefined;
+  }
+
   private async acquireWriter(): Promise<void> {
-    this.releaseWriter();
+    if (this.producer) {return;}
     const clientId = `schema-registry-${this.instanceId}-writer`;
     this.producer = new KafkaClient({
       ...this.kafkaClientOptions,
@@ -241,29 +402,74 @@ export class KafkaRegistryStore implements RegistryStore {
   }
 
   private async synchronizeState(): Promise<void> {
-    const metadata = await this.barrierClient.send({
-      topic: this.topic,
-      acks: -1,
-      messages: [{ key: JSON.stringify({ keytype: 'NOOP', magic: 0 }), value: null }],
+    try {
+      const metadata = await this.barrierClient.send({
+        topic: this.topic,
+        acks: -1,
+        messages: [{ key: JSON.stringify({ keytype: 'NOOP', magic: 0 }), value: null }],
+      });
+      const record = metadata[0];
+      if (!record || record.baseOffset === null) {throw new Error('Kafka did not return the Schema Registry barrier offset');}
+      const offset = safeOffset(record.baseOffset);
+      const started = Date.now();
+      const stallTimeoutMs = Math.min(5000, Math.max(1, Math.floor(this.startupTimeoutMs / 2)));
+      // An abandoned transaction can hold read_committed behind this acknowledged barrier.
+      try {
+        await this.waitForOffset(record.partition, offset, stallTimeoutMs);
+      } catch (error) {
+        if (!(error instanceof RegistryBarrierTimeoutError)) {throw error;}
+        let stalled = false;
+        try {stalled = await this.hasOpenTransactionBefore(record.partition, offset);}
+        catch (cause) {
+          this.logger({ level: 'warn', message: 'Could not inspect the Kafka Schema Registry stable offset', error: cause });
+        }
+        if (stalled) {
+          this.logger({ level: 'warn', message: 'Kafka Schema Registry commit stream is stalled, refreshing the writer' });
+          this.releaseWriter();
+          try {await this.acquireWriter();}
+          catch (cause) {this.releaseWriter(); throw cause;}
+        }
+        const remainingMs = Math.max(1, this.startupTimeoutMs - (Date.now() - started));
+        await this.waitForOffset(record.partition, offset, remainingMs);
+      }
+    } catch (error) {
+      this.scheduleRecovery(error);
+      if (this.connected && !this.closing && !this.replayFailed) {
+        throw new SchemaRegistryError(503, 50001, 'Kafka Schema Registry is recovering');
+      }
+      throw error;
+    }
+  }
+
+  private async hasOpenTransactionBefore(partition: number, offset: number): Promise<boolean> {
+    const response = await this.readerClient.admin.topics.listOffsets({
+      partitions: [{ topic: this.topic, partition, timestamp: -1n }],
+      isolationLevel: 'read_committed',
     });
-    const record = metadata[0];
-    if (!record || record.baseOffset === null) {throw new Error('Kafka did not return the Schema Registry barrier offset');}
-    await this.waitForOffset(record.partition, safeOffset(record.baseOffset));
+    const result = response.topics.find((topic) => topic.name === this.topic)
+      ?.partitions.find((entry) => entry.partitionIndex === partition);
+    return result !== undefined && result.errorCode === 0 && result.offset >= 0n && result.offset < BigInt(offset);
+  }
+
+  isReady(): boolean {
+    return this.connected && !this.closing && !this.recoveryTask && !this.consumerError && !this.replayFailed;
   }
 
   private async ensureConnected(): Promise<void> {
+    this.assertConnected();
+  }
+
+  private assertConnected(): void {
     if (!this.connected) {throw new Error('Kafka Registry Store is not connected');}
+    if (this.recoveryTask) {throw new SchemaRegistryError(503, 50001, 'Kafka Schema Registry is recovering');}
     if (this.consumerError) {throw new Error('Kafka Schema Registry consumer stopped', { cause: this.consumerError });}
   }
 
   private async closeClients(): Promise<void> {
     this.closing = true;
     this.connected = false;
-    await this.consumer.close().catch(() => undefined);
+    await this.closeConnection();
     this.releaseWriter();
-    this.barrierClient.disconnect();
-    this.readerClient.disconnect();
-    await this.consumerTask?.catch(() => undefined);
   }
 
   private async readLegacySnapshot(): Promise<RegistryState | undefined> {
@@ -274,6 +480,7 @@ export class KafkaRegistryStore implements RegistryStore {
       groupId: `schema-registry-legacy-${this.instanceId}`,
       autoOffsetReset: 'earliest',
       isolationLevel: 'read_committed',
+      enableAutoCommit: false,
     });
     let snapshot: RegistryState | undefined;
     let resolveRead!: () => void;
@@ -313,7 +520,7 @@ export class KafkaRegistryStore implements RegistryStore {
   private async writeInitialRecords(records: readonly KafkaRegistryRecord[]): Promise<void> {
     if (records.length === 0) {return;}
     let failure: unknown;
-    for (let attempt = 0; attempt < 8; attempt += 1) {
+    for (let attempt = 0; attempt < 32; attempt += 1) {
       try {
         await this.acquireWriter();
         await this.synchronizeState();
@@ -325,7 +532,7 @@ export class KafkaRegistryStore implements RegistryStore {
       } catch (error) {
         if (!isProducerFenced(error)) {throw error;}
         failure = error;
-        if (attempt < 7) {await delay(10 + Math.floor(Math.random() * 40) + attempt * 15);}
+        if (attempt < 31) {await delay(writerRetryDelay(attempt));}
       } finally {
         this.releaseWriter();
       }
@@ -337,16 +544,44 @@ export class KafkaRegistryStore implements RegistryStore {
     const producer = this.producer;
     if (!producer) {throw new Error('Kafka Schema Registry writer is not connected');}
     producer.beginTransaction();
+    let metadata: Awaited<ReturnType<KafkaClient['send']>>;
     try {
-      await producer.send({ topic: this.topic, acks: -1, messages: toKafkaMessages(records) });
-      await producer.commitTransaction();
+      metadata = await producer.send({ topic: this.topic, acks: -1, messages: toKafkaMessages(records) });
     } catch (error) {
       await producer.abortTransaction().catch(() => undefined);
       throw error;
     }
+    const first = metadata.find((entry) => entry.baseOffset !== null);
+    if (!first || first.baseOffset === null) {
+      await producer.abortTransaction().catch(() => undefined);
+      throw new Error('Kafka did not return the Schema Registry write offset');
+    }
+    let offset: number;
+    try {offset = safeOffset(first.baseOffset);}
+    catch (error) {await producer.abortTransaction().catch(() => undefined); throw error;}
+    this.pendingWrite = { partition: first.partition, offset, observed: false };
+    try {
+      await producer.commitTransaction();
+    } catch (error) {
+      await producer.abortTransaction().catch(() => undefined);
+      this.releaseWriter();
+      // A failed EndTxn response can arrive after the broker committed. Read through
+      // a later barrier before deciding whether the operation can be retried.
+      await this.synchronizeState();
+      if (this.pendingWrite.observed) {return;}
+      if (isRetryableCommitError(error)) {
+        throw new RetryableCommitError('Kafka transaction was aborted', { cause: error });
+      }
+      throw error;
+    } finally {
+      this.pendingWrite = undefined;
+    }
   }
 
   private markOffsetConsumed(partition: number, offset: number): void {
+    if (this.pendingWrite?.partition === partition && this.pendingWrite.offset === offset) {
+      this.pendingWrite.observed = true;
+    }
     const previous = this.lastConsumedOffsets.get(partition) ?? -1;
     this.lastConsumedOffsets.set(partition, Math.max(previous, offset));
     const waiters = this.offsetWaiters.get(partition);
@@ -360,7 +595,8 @@ export class KafkaRegistryStore implements RegistryStore {
     else {this.offsetWaiters.delete(partition);}
   }
 
-  private async waitForOffset(partition: number, offset: number): Promise<void> {
+  private async waitForOffset(partition: number, offset: number, timeoutMs: number): Promise<void> {
+    if (this.consumerError) {throw this.consumerError;}
     if ((this.lastConsumedOffsets.get(partition) ?? -1) >= offset) {return;}
     let resolve!: () => void;
     let reject!: (error: unknown) => void;
@@ -373,7 +609,8 @@ export class KafkaRegistryStore implements RegistryStore {
     waiters.push(waiter);
     this.offsetWaiters.set(partition, waiters);
     try {
-      await withTimeout(reached, this.startupTimeoutMs, 'Timed out synchronizing Schema Registry state from Kafka');
+      await withTimeout(reached, timeoutMs,
+        new RegistryBarrierTimeoutError('Timed out synchronizing Schema Registry state from Kafka'));
     } finally {
       const current = this.offsetWaiters.get(partition)?.filter((candidate) => candidate !== waiter) ?? [];
       if (current.length > 0) {this.offsetWaiters.set(partition, current);}
@@ -485,9 +722,9 @@ function toKafkaMessages(records: readonly KafkaRegistryRecord[]): Array<{ key: 
   return records.map(({ key, value }) => ({ key, value }));
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, error: string | Error): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    const timer = setTimeout(() => reject(typeof error === 'string' ? new Error(error) : error), timeoutMs);
     promise.then((value) => {
       clearTimeout(timer);
       resolve(value);
@@ -505,10 +742,25 @@ function safeOffset(offset: bigint): number {
 }
 
 function isProducerFenced(error: unknown): boolean {
+  if (error instanceof RetryableCommitError) {return true;}
   if (typeof error !== 'object' || error === null) {return false;}
-  const candidate = error as { type?: unknown; code?: unknown; message?: unknown };
-  const text = `${String(candidate.type ?? '')} ${String(candidate.code ?? '')} ${String(candidate.message ?? '')}`.toLowerCase();
-  return text.includes('fenc') || text.includes('producer epoch') || text.includes('invalid producer id mapping');
+  const candidate = error as { type?: unknown; code?: unknown; errorCode?: unknown; message?: unknown };
+  if ([47, 48, 49, 51, 90].includes(Number(candidate.errorCode ?? candidate.code))) {return true;}
+  const text = `${String(candidate.type ?? '')} ${String(candidate.code ?? '')} ${String(candidate.message ?? '')}`
+    .toLowerCase().replaceAll('_', ' ');
+  return text.includes('fenc') || text.includes('producer epoch') ||
+    text.includes('invalid producer id mapping') || text.includes('invalid txn state') ||
+    text.includes('invalid transaction state') || text.includes('concurrent transactions');
+}
+
+function isRetryableCommitError(error: unknown): boolean {
+  if (error instanceof KafkaTransportError) {return true;}
+  return typeof error === 'object' && error !== null &&
+    (error as { errorCode?: unknown }).errorCode === -1;
+}
+
+function writerRetryDelay(attempt: number): number {
+  return Math.min(400, 10 * 2 ** Math.min(attempt, 6)) + Math.floor(Math.random() * 40);
 }
 
 function delay(milliseconds: number): Promise<void> {
