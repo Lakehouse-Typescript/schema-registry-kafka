@@ -217,11 +217,16 @@ export class KafkaRegistryStore implements RegistryStore {
         backoff = Math.min(maxDelayMs, backoff * 2);
       }
     }
+    const brokerCount = this.readerClient.metadataSnapshot?.brokers.length;
+    const replicationFactor = brokerCount ? Math.min(this.replicationFactor, brokerCount) : this.replicationFactor;
+    if (replicationFactor < this.replicationFactor) {
+      this.logger({ level: 'warn', message: `Requesting ${replicationFactor} replicas for '${this.topic}' instead of ${this.replicationFactor} to match the live broker count` });
+    }
     const createResult = await this.readerClient.admin.topics.createTopics({
       topics: [{
         name: this.topic,
         numPartitions: 1,
-        replicationFactor: this.replicationFactor,
+        replicationFactor,
         configs: [{ name: 'cleanup.policy', value: 'compact' }],
       }],
     });

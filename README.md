@@ -57,8 +57,8 @@ Kafka tombstones pass through as `null`. Set `schemaType` to `JSON` or
 `PROTOBUF` for the other formats. For Protobuf, use the optional `messageName`
 to select a nested or non-first message.
 
-The listener defaults to loopback and new Kafka topics use three replicas.
-The example uses one replica for a single-broker local environment.
+The listener defaults to loopback. New topics use the smaller of the requested
+replication factor (three by default) and the live broker count.
 
 The `schema-registry-kafka/serde` entry point also exports standalone datum and
 frame helpers. The payload prefix follows the
