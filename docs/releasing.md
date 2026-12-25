@@ -1,6 +1,6 @@
 # Releasing
 
-Update the package version and changelog, then run the unit, package-install,
+Update the package version, then run the unit, package-install,
 Java, and Python interoperability checks described in the README.
 
 The registry supports `avsc` 5.7.9 and later and `kafka-platform` 0.5.0
