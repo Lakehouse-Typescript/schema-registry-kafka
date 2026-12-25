@@ -325,6 +325,10 @@ export class SchemaRegistryClient {
     const url = new URL(`./${path.replace(/^\/+/, '')}`, this.baseUrl);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value === undefined || value === null) {continue;}
+      if ((key === 'offset' || key === 'limit') && !Number.isSafeInteger(value)) {
+        throw new RangeError(`${key} must be a safe integer`);
+      }
+      if (key === 'offset' && value < 0) {throw new RangeError('offset must be non-negative');}
       if (Array.isArray(value)) {
         for (const item of value) {url.searchParams.append(key, String(item));}
       } else {

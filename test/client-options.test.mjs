@@ -53,3 +53,18 @@ test('client handles empty and malformed error responses', async () => {
   response = new Response('plain text');
   assert.equal(await client.listSubjects(), 'plain text');
 });
+
+test('validates pagination before dispatch and keeps negative limits for unbounded lists', async () => {
+  const calls = [];
+  const client = new SchemaRegistryClient({
+    baseUrl: 'http://registry.invalid/',
+    fetch: async (url) => { calls.push(url.search); return Response.json([]); },
+  });
+  for (const value of [Infinity, NaN, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(client.listContexts({ limit: value }), RangeError);
+    await assert.rejects(client.listContexts({ offset: value }), RangeError);
+  }
+  await assert.rejects(client.listContexts({ offset: -1 }), RangeError);
+  await client.listContexts({ offset: 0, limit: -1 });
+  assert.deepEqual(calls, ['?offset=0&limit=-1']);
+});
