@@ -181,6 +181,13 @@ export interface SchemaRegistrySerdeOptions {
   cacheSize?: number;
 }
 
+export interface DecodedMessage<T = unknown> {
+  schemaId: number;
+  schemaType: SchemaType;
+  value: T;
+  messageName?: string;
+}
+
 /** Register and decode Confluent framed messages using the schema ID in each message. */
 export class SchemaRegistrySerde {
   private readonly registrations = new Map<string, Promise<number>>();
@@ -225,10 +232,19 @@ export class SchemaRegistrySerde {
     return encodeConfluentFrame(id, payload);
   }
 
-  async decode(bytes: Uint8Array | null, options: { subject?: string } = {}): Promise<{
-    schemaId: number; schemaType: SchemaType; value: unknown; messageName?: string;
-  } | null> {
+  decode<T>(bytes: Uint8Array | null, options: {
+    subject?: string; validate: (value: unknown) => T;
+  }): Promise<DecodedMessage<Awaited<T>> | null>;
+  decode(bytes: Uint8Array | null, options?: { subject?: string }): Promise<DecodedMessage | null>;
+  async decode(bytes: Uint8Array | null, options: {
+    subject?: string; validate?: (value: unknown) => unknown;
+  } = {}): Promise<DecodedMessage | null> {
     if (bytes === null) return null;
+    const message = await this.decodeMessage(bytes, options);
+    return options.validate ? { ...message, value: await options.validate(message.value) } : message;
+  }
+
+  private async decodeMessage(bytes: Uint8Array, options: { subject?: string }): Promise<DecodedMessage> {
     const id = readConfluentSchemaId(bytes);
     const schema = await this.load(id, options.subject);
     const frame = decodeConfluentFrame(bytes, schema.type === 'PROTOBUF');

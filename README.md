@@ -78,6 +78,10 @@ replication factor (three by default) and the live broker count. See the
 - [Debezium converters](docs/debezium.md) and [Tableflow](docs/tableflow.md) show integration settings.
 - [Lakehouse Kafka](https://github.com/Lakehouse-Typescript/lakehouse-kafka/blob/main/docs/schema-registry.md) shows decoding in a row mapper.
 
+## Validate application values
+
+Pass `{ validate: (value) => orderSchema.parse(value) }` to `serde.decode(bytes, options)` to infer the type of `message.value` from your parser. The result keeps the schema ID, schema type and Protobuf message name. A Kafka tombstone returns `null` before validation. Parser errors reject the call.
+
 ## Development
 
 ```sh

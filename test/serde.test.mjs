@@ -93,6 +93,9 @@ test('uses the ID in each record across schema evolution and handles tombstones'
   assert.equal(newRecord.value.note, 'added');
   assert.equal(await serde.encode('orders-value', { schema: avro }, null), null);
   assert.equal(await serde.decode(null), null);
+  const reject = { validate() { throw new Error('unexpected value'); } };
+  assert.equal(await serde.decode(null, reject), null);
+  await assert.rejects(serde.decode(first, reject), /unexpected value/u);
   const raw = await serde.encode('bytes-value', { schema: '"bytes"' }, Uint8Array.of(0, 255, 12));
   assert.deepEqual([...raw.subarray(5)], [0, 255, 12]);
   assert.deepEqual([...(await serde.decode(raw)).value], [0, 255, 12]);
@@ -103,6 +106,9 @@ test('uses the ID in each record across schema evolution and handles tombstones'
   });
   assert.deepEqual((await serde.decode(protoBytes)).value, { name: 'two' });
   assert.equal((await serde.decode(protoBytes)).messageName, 'example.Second');
+  const checked = await serde.decode(protoBytes, { validate: async (row) => row.name.toUpperCase() });
+  assert.equal(checked.messageName, 'example.Second');
+  assert.equal(checked.value, 'TWO');
 });
 
 test('resolves Avro references and shares concurrent requests', async (t) => {
