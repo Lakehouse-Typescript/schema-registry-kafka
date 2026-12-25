@@ -1131,7 +1131,7 @@ export class SchemaRegistryService {
 
   getServerVersion(): { version: string; commitId: string } {
     return {
-      version: this.serverMetadata.version ?? process.env.SCHEMA_REGISTRY_VERSION ?? '0.1.0',
+      version: this.serverMetadata.version ?? process.env.SCHEMA_REGISTRY_VERSION ?? '0.2.0',
       commitId: this.serverMetadata.commitId ?? process.env.SCHEMA_REGISTRY_COMMIT_ID ?? 'unknown',
     };
   }
