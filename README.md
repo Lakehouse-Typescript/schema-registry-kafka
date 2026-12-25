@@ -1,10 +1,12 @@
 # Schema Registry Kafka
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Ecosystem][lh-hub]
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 
 Run a Kafka-backed schema registry and exchange Confluent-framed Avro, JSON Schema,
 and Protobuf records from TypeScript. The package includes an HTTP client, a server,
 and shared serialization helpers.
+
+[Quick start](#start) · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Guides](#api-and-integrations) · [Development](#development) · [License](#license)
 
 ## Start
 
