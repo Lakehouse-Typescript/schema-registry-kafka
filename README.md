@@ -1,32 +1,27 @@
 # Schema Registry Kafka
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 Run a Kafka-backed schema registry and exchange Confluent-framed Avro, JSON Schema,
 and Protobuf records from TypeScript. The package includes an HTTP client, a server,
 and shared serialization helpers.
 
 ## Start
 
-Use Node.js 22.15 or later and a Kafka broker.
-
-```sh
-npx schema-registry-kafka --bootstrap-servers localhost:9092 \
-  --replication-factor 1
-```
-
-For local development, start with an in-memory store.
-
-```sh
-npx schema-registry-kafka --storage memory
-```
-
-See the [server guide](docs/server.md) for Kafka storage, TLS, authentication,
-configuration, and existing deployments.
-
-## Serialize records
+Use Node.js 22.15 or later. In a new directory, start a local registry
+with in-memory storage. Leave this terminal open while you run the example.
 
 ```sh
 npm install schema-registry-kafka
+npx schema-registry-kafka --storage memory
 ```
+
+## Serialize records
+
+In a second terminal in the same directory, save this as `order.mts`.
+Run `node --experimental-strip-types order.mts`. A fresh registry prints
+`1 { id: 'order-1' }`. Press Ctrl+C in the first terminal to stop the
+registry and discard the in-memory schemas.
 
 ```ts
 import { SchemaRegistryClient } from 'schema-registry-kafka/client';
@@ -47,7 +42,8 @@ console.log(decoded?.schemaId, decoded?.value);
 ```
 
 The decoder selects the schema ID carried by each record, including older versions.
-For a named context, pass the subject when decoding:
+For a named context, append this call using a subject registered in that
+context and the bytes encoded for it.
 
 ```ts
 const decodedInContext = await serde.decode(bytes, { subject: ':sales:orders-value' });
@@ -57,12 +53,22 @@ Kafka tombstones pass through as `null`. Set `schemaType` to `JSON` or
 `PROTOBUF` for the other formats. For Protobuf, use the optional `messageName`
 to select a nested or non-first message.
 
-The listener defaults to loopback. New topics use the smaller of the requested
-replication factor (three by default) and the live broker count.
-
 The `schema-registry-kafka/serde` entry point also exports standalone datum and
 frame helpers. The payload prefix follows the
 [Confluent wire format](https://docs.confluent.io/platform/current/schema-registry/fundamentals/serdes-develop/overview.html).
+
+## Store schemas in Kafka
+
+For persistent storage, start a Kafka broker on `localhost:9092` and run
+the registry with a replication factor of one for a single broker.
+
+```sh
+npx schema-registry-kafka --bootstrap-servers localhost:9092 --replication-factor 1
+```
+
+The listener defaults to loopback. New topics use the smaller of the requested
+replication factor (three by default) and the live broker count. See the
+[server guide](docs/server.md) for TLS, authentication, and configuration.
 
 ## API and integrations
 
@@ -99,3 +105,6 @@ See the [release guide](docs/releasing.md) for publishing.
 ## License
 
 [Apache-2.0](LICENSE)
+
+[lh-pkg]: https://www.npmjs.com/package/schema-registry-kafka
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

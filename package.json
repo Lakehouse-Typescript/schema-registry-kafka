@@ -1,7 +1,7 @@
 {
   "name": "schema-registry-kafka",
   "version": "0.1.0",
-  "description": "A Kafka backed schema registry and Confluent compatible serializers for TypeScript.",
+  "description": "Run a Kafka schema registry and serialize Avro, JSON Schema, and Protobuf records in TypeScript.",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
@@ -11,7 +11,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/schema-registry-kafka.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/schema-registry-kafka#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/schema-registry-kafka",
   "keywords": [
     "kafka",
     "schema-registry",
@@ -58,7 +58,7 @@
     "test:confluent-java": "npm run build && node --test test/compat/confluent-schema-registry.integration.mjs",
     "test:confluent-python": "npm run build && node --test test/compat/confluent-python.integration.mjs",
     "start": "node dist/schema-registry/bin/schema-registry.js",
-    "prepack": "npm run build"
+    "prepack": "npm run build -- --sourceMap false --inlineSources false"
   },
   "dependencies": {
     "ajv": ">=8.20.0",
