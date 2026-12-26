@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util';
 
-export const cliHelp = `Usage
+export const cliHelp = `Usage:
   schema-registry-kafka [options]
 
 Options
@@ -9,7 +9,8 @@ Options
   --storage <kafka|memory>      Storage backend (default kafka)
   --topic <name>                Kafka registry topic
   --replication-factor <n>      Topic replication factor (default 3)
-  --help                        Show this help
+  -h, --help                    Show this help
+  --version                     Print the package version
 
 Environment variables beginning with SCHEMA_REGISTRY_ configure authentication,
 TLS and Kafka connections. Command line options take precedence.

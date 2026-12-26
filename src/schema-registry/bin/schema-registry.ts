@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,9 +19,26 @@ type KafkaCommandConfigModule = {
   >;
 };
 
-const cli = parseCliOptions(process.argv.slice(2), process.env);
+if (process.argv.length === 3 && process.argv[2] === '--version') {
+  const { version } = createRequire(import.meta.url)('../../../package.json') as { version: string };
+  console.log(version);
+  process.exit(0);
+}
+const args = process.argv.slice(2);
+if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+  console.log(cliHelp.trimEnd());
+  process.exit(0);
+}
+let cli: ReturnType<typeof parseCliOptions>;
+try {
+  cli = parseCliOptions(args, process.env);
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`schema-registry-kafka: ${message}\nRun schema-registry-kafka --help for usage.`);
+  process.exit(2);
+}
 if (cli.help) {
-  process.stdout.write(cliHelp);
+  console.log(cliHelp.trimEnd());
   process.exit(0);
 }
 const httpsOptions = await loadHttpsOptions();
