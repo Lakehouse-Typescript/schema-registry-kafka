@@ -1,5 +1,7 @@
 # Kafka Schema Registry features
 
+[Quick start](README.md#start) · [schema-registry-kafka](README.md)
+
 ## Run a registry
 
 - Start with in-memory storage for local development or persist schemas in Kafka.
