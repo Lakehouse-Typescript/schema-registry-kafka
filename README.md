@@ -16,9 +16,13 @@ npm install schema-registry-kafka
 npx schema-registry-kafka --storage memory
 ```
 
+In a second terminal, run `curl --fail http://127.0.0.1:8081/subjects`.
+A fresh in-memory registry returns `[]`. Run the same command after the
+example to see `orders-value` in the list.
+
 ## Serialize records
 
-In a second terminal in the same directory, save this as `order.mts`.
+In that second terminal, save this as `order.mts` in the same directory.
 Run `node --experimental-strip-types order.mts`. A fresh registry prints
 `1 { id: 'order-1' }`. Press Ctrl+C in the first terminal to stop the
 registry and discard the in-memory schemas.
@@ -27,7 +31,7 @@ registry and discard the in-memory schemas.
 import { SchemaRegistryClient } from 'schema-registry-kafka/client';
 import { SchemaRegistrySerde } from 'schema-registry-kafka/serde';
 
-const client = new SchemaRegistryClient({ baseUrl: 'http://localhost:8081' });
+const client = new SchemaRegistryClient({ baseUrl: 'http://127.0.0.1:8081' });
 const serde = new SchemaRegistrySerde(client);
 const schema = JSON.stringify({
   type: 'record',
