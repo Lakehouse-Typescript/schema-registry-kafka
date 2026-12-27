@@ -182,3 +182,21 @@ test('registry modes, configuration scopes and deletion follow their lifecycles'
   assert.equal(await service.deleteConfig('orders'), 'FULL');
   assert.equal(await service.deleteConfig(), 'NONE');
 });
+
+test('associations distinguish absent subjects and versions from storage errors', async (t) => {
+  const service = serviceFor(t);
+  const request = {
+    resourceName: 'orders', resourceNamespace: 'cluster', resourceId: 'id-1',
+    associations: [{ subject: 'shared', lifecycle: 'WEAK' }],
+  };
+  const conflict = (error) => error instanceof SchemaRegistryError && error.errorCode === 40907;
+  await assert.rejects(service.createAssociation(request), conflict);
+  await service.register('shared', schema);
+  await service.deleteSubject('shared');
+  await assert.rejects(service.createAssociation(request), conflict);
+  for (const failure of [new Error('backend offline'), new SchemaRegistryError(503, 50001, 'read failed')]) {
+    service.getVersion = async () => {throw failure;};
+    await assert.rejects(service.createAssociation(request), (error) => error === failure);
+  }
+  assert.deepEqual(await service.getAssociationsByResourceId('id-1'), []);
+});

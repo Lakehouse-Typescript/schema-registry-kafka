@@ -151,6 +151,11 @@ import {
   versionsToCheck,
 } from './registry-service-utils.js';
 
+function isMissingVersion(error: unknown): boolean {
+  return error instanceof SchemaRegistryError && error.status === 404 &&
+    (error.errorCode === 40401 || error.errorCode === 40402);
+}
+
 export class SchemaRegistryService {
   readonly store: RegistryStore;
   private readonly providers = new Map<SchemaType, SchemaProvider>();
@@ -457,7 +462,7 @@ export class SchemaRegistryService {
         try {
           latestBySubject.set(association.subject, await this.getVersion(association.subject, 'latest'));
         } catch (error) {
-          if (!(error instanceof SchemaRegistryError) || error.status !== 404) {throw error;}
+          if (!isMissingVersion(error)) {throw error;}
           latestBySubject.set(association.subject, undefined);
         }
       }
@@ -550,7 +555,8 @@ export class SchemaRegistryService {
       if (!entry.info.schema) {
         try {
           await this.getVersion(entry.subject, 'latest');
-        } catch {
+        } catch (error) {
+          if (!isMissingVersion(error)) {throw error;}
           throw new SchemaRegistryError(409, 40907, `No active (non-deleted) version exists for subject '${entry.subject}'`);
         }
         continue;
