@@ -211,7 +211,10 @@ export class SchemaRegistrySerde {
       registration = this.client.registerSchema(subject, request).then(({ id }) => id);
       if (this.registrations.size >= this.cacheSize) this.registrations.delete(this.registrations.keys().next().value!);
       this.registrations.set(key, registration);
-      void registration.catch(() => this.registrations.delete(key));
+      const current = registration;
+      void registration.catch(() => {
+        if (this.registrations.get(key) === current) this.registrations.delete(key);
+      });
     }
     const id = await registration;
     const schema = await this.load(id, subject);

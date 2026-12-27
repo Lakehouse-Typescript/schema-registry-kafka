@@ -45,6 +45,11 @@ const decoded = await serde.decode(bytes);
 console.log(decoded?.schemaId, decoded?.value);
 ```
 
+Reuse one `SchemaRegistrySerde` across messages. It shares concurrent
+registrations for the same subject and schema and caches lookups by
+registry context and schema ID. Use `new SchemaRegistrySerde(client, { cacheSize: 256 })`
+to keep up to 256 entries in each cache.
+
 The decoder selects the schema ID carried by each record, including older versions.
 For a named context, append this call using a subject registered in that
 context and the bytes encoded for it.

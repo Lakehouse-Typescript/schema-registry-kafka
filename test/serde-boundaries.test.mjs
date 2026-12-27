@@ -46,6 +46,27 @@ test('serializer caches evict old entries and retry failed registry requests', a
   assert.equal(lookups.filter((id) => id === 1).length, 3);
 });
 
+test('a late registration failure preserves a newer cache entry for the same subject', async () => {
+  let calls = 0;
+  let rejectFirst;
+  const serde = new SchemaRegistrySerde({
+    async registerSchema() {
+      calls++;
+      if (calls === 1) return new Promise((_, reject) => { rejectFirst = reject; });
+      return { id: calls };
+    },
+    async getSchemaById() { return { schema: '"string"' }; },
+  }, { cacheSize: 1 });
+  const request = { schema: '"string"' };
+  const first = serde.encode('orders', request, 'a');
+  await serde.encode('other', request, 'b');
+  const replacement = await serde.encode('orders', request, 'c');
+  rejectFirst(new Error('late failure'));
+  await assert.rejects(first, /late failure/u);
+  assert.deepEqual(await serde.encode('orders', request, 'c'), replacement);
+  assert.equal(calls, 3);
+});
+
 test('serializer rejects mismatched references and invalid values', async () => {
   const schemas = new Map([
     [1, { schemaType: 'AVRO', schema: '"bytes"' }],
