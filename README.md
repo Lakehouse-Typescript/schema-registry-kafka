@@ -129,6 +129,17 @@ The Java check requires a JDK and Maven. The Python check requires
 `confluent-kafka[avro,json,protobuf]`.
 See the [release guide](docs/releasing.md) for publishing.
 
+### Reconcile an uncertain write
+
+A broker or transport error can arrive after a transaction commits. The Kafka
+fixtures check the stable offset, recover after a broker interruption and
+reconcile the committed transaction.
+
+```sh
+npm run build
+node --test test/kafka-recovery-regressions.test.mjs
+```
+
 ## License
 
 [Apache-2.0](LICENSE)
