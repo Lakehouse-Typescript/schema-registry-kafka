@@ -91,6 +91,20 @@ replication factor (three by default) and the live broker count. See the
 
 Pass `{ validate: (value) => orderSchema.parse(value) }` to `serde.decode(bytes, options)` to infer the type of `message.value` from your parser. The result keeps the schema ID, schema type and Protobuf message name. A Kafka tombstone returns `null` before validation. Parser errors reject the call.
 
+## Handle errors
+
+Import `SchemaRegistryError` and `isSchemaRegistryError` from
+`schema-registry-kafka/errors`. Use `isSchemaRegistryError(error, 40401)` to narrow a caught value and its
+`errorCode` in TypeScript. The guard checks the error class and the exact errorCode.
+
+## Resource cleanup
+
+Use `await using` with `SchemaRegistryHttpServer` and `SchemaRegistryService` to call
+`close()` on scope exit.
+
+Declare the service before the HTTP server so the listener closes before the registry
+store.
+
 ## Development
 
 ```sh
