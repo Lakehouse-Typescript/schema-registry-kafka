@@ -94,8 +94,10 @@ Pass `{ validate: (value) => orderSchema.parse(value) }` to `serde.decode(bytes,
 ## Handle errors
 
 Import `SchemaRegistryError` and `isSchemaRegistryError` from
-`schema-registry-kafka/errors`. Use `isSchemaRegistryError(error, 40401)` to narrow a caught value and its
-`errorCode` in TypeScript. The guard checks the error class and the exact errorCode.
+`schema-registry-kafka` or `schema-registry-kafka/errors`. Use
+`isSchemaRegistryError(error, 40401)` to narrow a caught value and its
+`errorCode` in TypeScript. The guard checks the error class and the exact
+errorCode.
 
 ## Resource cleanup
 
