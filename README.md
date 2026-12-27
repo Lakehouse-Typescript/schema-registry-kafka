@@ -4,12 +4,16 @@ Run a Kafka-backed schema registry and serialize Avro, JSON Schema, and Protobuf
 
 Node.js 22.15.0+ · [`schema-registry-kafka` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#start) · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Guides](#api-and-integrations) · [Development](#development) · [License](#license)
+[Quick start](#start) · [Serialize records](#serialize-records) · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Guides](#api-and-integrations) · [Development](#development) · [License](#license)
 
 ## Start
 
-Use Node.js 22.15 or later. In a new directory, start a local registry
-with in-memory storage. Leave this terminal open while you run the example.
+Register an Avro schema, encode one order, then decode it using the schema
+ID carried by the record. The quick start uses an in-memory registry. See
+[Store schemas in Kafka](#store-schemas-in-kafka) to keep schemas across restarts.
+
+With Node.js 22.15 or later, run these commands in a new directory and leave
+the registry running in this terminal.
 
 ```sh
 npm install schema-registry-kafka
@@ -60,11 +64,26 @@ const decodedInContext = await serde.decode(bytes, { subject: ':sales:orders-val
 
 Kafka tombstones pass through as `null`. Set `schemaType` to `JSON` or
 `PROTOBUF` for the other formats. For Protobuf, use the optional `messageName`
-to select a nested or non-first message.
+to select a specific message, including a nested one.
 
 The `schema-registry-kafka/serde` entry point also exports standalone datum and
 frame helpers. The payload prefix follows the
 [Confluent wire format](https://docs.confluent.io/platform/current/schema-registry/fundamentals/serdes-develop/overview.html).
+
+When you already have serialized Protobuf bytes, pass the schema ID, payload,
+and message index path to `encodeConfluentFrame`. Supply one integer per level
+of nesting, starting with the top-level message. The path `[0]` selects the
+first top-level message. Pass `true` to `decodeConfluentFrame` to read the path
+and recover the payload.
+
+```ts
+import { decodeConfluentFrame, encodeConfluentFrame } from 'schema-registry-kafka/serde';
+
+const payload = Uint8Array.of(8, 42);
+const frame = encodeConfluentFrame(7, payload, [0]);
+const record = decodeConfluentFrame(frame, true);
+console.log(record.schemaId, record.indexes, [...record.payload]); // 7 [0] [8, 42]
+```
 
 ## Store schemas in Kafka
 

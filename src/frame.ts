@@ -13,32 +13,28 @@ export function readConfluentSchemaId(bytes: Uint8Array): number {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1);
 }
 
-function writeIndex(value: number): number[] {
+function writeIndex(prefix: number[], value: number): void {
   if (!Number.isSafeInteger(value) || value < 0 || value > 0x7fff_ffff) {
     throw new SchemaFrameError('Invalid Protobuf message index');
   }
-  let remaining = BigInt(value) * 2n;
-  const result: number[] = [];
+  let remaining = value * 2;
   do {
-    const byte = Number(remaining & 0x7fn);
-    remaining >>= 7n;
-    result.push(byte | (remaining ? 0x80 : 0));
+    const byte = remaining & 0x7f;
+    remaining >>>= 7;
+    prefix.push(byte | (remaining ? 0x80 : 0));
   } while (remaining);
-  return result;
 }
 
 function readIndex(bytes: Uint8Array, start: number): { value: number; next: number } {
-  let value = 0n;
+  let value = 0;
   for (let index = 0; index < 5; index += 1) {
     const byte = bytes[start + index];
     if (byte === undefined) throw new SchemaFrameError('Confluent Protobuf message index is truncated');
-    value |= BigInt(byte & 0x7f) << BigInt(index * 7);
+    // A 32-bit ZigZag value has four bits left after the first four groups.
+    if (index === 4 && byte > 0x0f) break;
+    value |= (byte & 0x7f) << (index * 7);
     if (!(byte & 0x80)) {
-      const signed = (value >> 1n) ^ -(value & 1n);
-      if (signed > 0x7fff_ffffn || signed < -0x8000_0000n) {
-        throw new SchemaFrameError('Confluent Protobuf message index is too large');
-      }
-      return { value: Number(signed), next: start + index + 1 };
+      return { value: (value >>> 1) ^ -(value & 1), next: start + index + 1 };
     }
   }
   throw new SchemaFrameError('Confluent Protobuf message index is too large');
@@ -65,12 +61,15 @@ export function encodeConfluentFrame(schemaId: number, payload: Uint8Array, inde
   if (!Number.isSafeInteger(schemaId) || schemaId < 0 || schemaId > 0x7fff_ffff) {
     throw new SchemaFrameError('Invalid schema ID');
   }
-  let prefix: number[] = [];
+  const prefix: number[] = [];
   if (indexes) {
     if (!indexes.length || indexes.length > maxIndexDepth) throw new SchemaFrameError('Invalid Protobuf message index depth');
-    prefix = indexes.length === 1 && indexes[0] === 0
-      ? [0]
-      : [...writeIndex(indexes.length), ...indexes.flatMap(writeIndex)];
+    if (indexes.length === 1 && indexes[0] === 0) {
+      prefix.push(0);
+    } else {
+      writeIndex(prefix, indexes.length);
+      for (const index of indexes) writeIndex(prefix, index);
+    }
   }
   const result = new Uint8Array(5 + prefix.length + payload.length);
   new DataView(result.buffer).setUint32(1, schemaId);

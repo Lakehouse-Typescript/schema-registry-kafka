@@ -142,3 +142,21 @@ test('Confluent framing rejects invalid IDs, indexes and malformed varints', () 
   const frame = encodeConfluentFrame(0x7fff_ffff, payload, [0x7fff_ffff, 128]);
   assert.deepEqual(decodeConfluentFrame(frame, true), { schemaId: 0x7fff_ffff, indexes: [0x7fff_ffff, 128], payload });
 });
+
+test('a missing Protobuf index cannot shift the payload into the index path', () => {
+  const { encodeConfluentFrame, SchemaFrameError } = publicApi;
+  const indexes = [4, , 1];
+  assert.throws(() => encodeConfluentFrame(2, Uint8Array.of(2, 7), indexes), SchemaFrameError);
+});
+
+test('Protobuf index paths use unsigned varints across the full ZigZag range', () => {
+  const { encodeConfluentFrame, decodeConfluentFrame, decodeProtobufMessageIndexes, SchemaFrameError } = publicApi;
+  const indexes = [63, 64, 0x4000_0000, 0x7fff_ffff];
+  const payload = Uint8Array.of(7);
+  const frame = encodeConfluentFrame(42, payload, indexes);
+  assert.deepEqual([...frame], [
+    0, 0, 0, 0, 42, 8, 126, 128, 1, 128, 128, 128, 128, 8, 254, 255, 255, 255, 15, 7,
+  ]);
+  assert.deepEqual(decodeConfluentFrame(frame, true), { schemaId: 42, indexes, payload });
+  assert.throws(() => decodeProtobufMessageIndexes(Uint8Array.of(2, 128, 128, 128, 128, 16)), SchemaFrameError);
+});
