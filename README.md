@@ -2,9 +2,11 @@
 
 Register schemas over HTTP and exchange Confluent-framed Kafka records. Use the TypeScript client and serializer with a registry in memory or store schema versions in Kafka.
 
-Node.js 22.15+ · [`schema-registry-kafka` on npm](https://www.npmjs.com/package/schema-registry-kafka) · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Serialization and integration guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`schema-registry-kafka` on npm](https://www.npmjs.com/package/schema-registry-kafka) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Serialization and integration guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
-## Start
+<a id="start"></a>
+
+## Quick start
 
 Start an in-memory registry in a new directory.
 

@@ -11,7 +11,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/schema-registry-kafka.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/schema-registry-kafka",
+  "homepage": "https://github.com/Lakehouse-Typescript/schema-registry-kafka#readme",
   "keywords": [
     "kafka",
     "schema-registry",
@@ -25,6 +25,7 @@
     "dist/",
     "docs/",
     "README.md",
+    "FEATURES.md",
     "LICENSE"
   ],
   "main": "./dist/index.js",
