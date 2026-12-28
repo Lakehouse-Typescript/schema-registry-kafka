@@ -58,6 +58,18 @@ replication factor (three by default) and the live broker count. See the
 
 ## Validate application values
 
+JSON Schema validation runs on the serialized JSON document. Dates become
+ISO strings, and custom `toJSON()` methods run once during encoding. The
+decoder checks the same schema and references before calling your parser.
+
+Use finite JSON numbers and keep integer values between
+`-9007199254740991` and `9007199254740991` inclusive. For larger IDs, use
+a string field in the schema and send the digits as text, such as
+`{"id":"9223372036854775807"}`. Both encoding and decoding raise a
+`RangeError` for integers outside the safe range, nonfinite numbers, or
+JSON fractions that round to an integer, including underflow to zero.
+Exact integer spellings such as `1.0` and `10e-1` both decode as `1`.
+
 Pass `{ validate: (value) => orderSchema.parse(value) }` to `serde.decode(bytes, options)` to infer the type of `message.value` from your parser. The result keeps the schema ID, schema type and Protobuf message name. A Kafka tombstone returns `null` before validation. Parser errors reject the call.
 
 ## Handle errors

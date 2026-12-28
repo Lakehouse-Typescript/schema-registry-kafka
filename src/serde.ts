@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { isNumberObject } from 'node:util/types';
 import { Ajv, type ValidateFunction } from 'ajv';
 import { Ajv2019 } from 'ajv/dist/2019.js';
 import { Ajv2020 } from 'ajv/dist/2020.js';
@@ -151,22 +152,49 @@ function jsonValidator(source: string, references: Readonly<Record<string, strin
   });
 }
 
-function validateJson(source: string, value: unknown, references: Readonly<Record<string, string>>): void {
+// The parser has checked the syntax. Shift the decimal point by the exponent
+// and inspect only the digits that belong to the mathematical fraction.
+function hasFractionalDigits(source: string): boolean {
+  if (!/[.eE]/u.test(source)) return false;
+  const [coefficient, exponent = '0'] = source.split(/[eE]/u);
+  const [whole, fraction = ''] = coefficient!.split('.');
+  const places = fraction.length - Number(exponent);
+  return places > 0 && /[1-9]/u.test((whole! + fraction).slice(-places));
+}
+
+function checkJsonNumber(_key: string, value: unknown, context?: { source: string }): unknown {
+  // JSON.stringify normally unboxes Number objects after the replacer runs.
+  if (typeof value === 'object' && isNumberObject(value)) value = Number(value);
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new RangeError('JSON numbers must be finite');
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      throw new RangeError('JSON integer exceeds the safe integer range. Use a string for exact IDs.');
+    }
+    if (Number.isInteger(value) && context && hasFractionalDigits(context.source)) {
+      throw new RangeError('JSON fraction would round to an integer. Use a string for the exact value.');
+    }
+  }
+  return value;
+}
+
+function parseJsonDatum(source: string, text: string, references: Readonly<Record<string, string>>): unknown {
+  const value: unknown = JSON.parse(text, checkJsonNumber);
   const validate = jsonValidator(source, references);
   if (!validate(value)) throw new Error('JSON Schema validation failed: ' + JSON.stringify(validate.errors));
+  return value;
 }
 
 export function encodeJsonDatum(source: string, value: unknown, references: Readonly<Record<string, string>> = {}): Uint8Array {
-  validateJson(source, value, references);
-  const text = JSON.stringify(value);
+  // Check numbers before stringify turns infinities and NaN into null. Validate
+  // the resulting document so getters and toJSON run once, before validation.
+  const text = JSON.stringify(value, checkJsonNumber);
   if (text === undefined) throw new Error('Value cannot be serialized as JSON');
+  parseJsonDatum(source, text, references);
   return new TextEncoder().encode(text);
 }
 
 export function decodeJsonDatum(source: string, bytes: Uint8Array, references: Readonly<Record<string, string>> = {}): unknown {
-  const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  validateJson(source, value, references);
-  return value;
+  return parseJsonDatum(source, new TextDecoder('utf-8', { fatal: true }).decode(bytes), references);
 }
 
 type RegistryAccess = Pick<SchemaRegistryClient, 'registerSchema' | 'getSchemaById' | 'getVersion'>;
