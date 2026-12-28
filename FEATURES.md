@@ -17,4 +17,4 @@
 - Pass a parser to `decode` to validate the value and infer its TypeScript type.
 - Read the schema metadata alongside the parsed value and handle Kafka tombstones as `null`.
 
-[Serialize records](README.md#serialize-records) · [Store schemas in Kafka](README.md#store-schemas-in-kafka) · [Validate application values](README.md#validate-application-values) · [Debezium converters](docs/debezium.md) · [Tableflow](docs/tableflow.md)
+[Serialize records](README.md#serialize-records) · [Store schemas in Kafka](README.md#store-schemas-in-kafka) · [Validate application values](docs/usage.md#validate-application-values) · [Debezium converters](docs/debezium.md) · [Tableflow](docs/tableflow.md)
