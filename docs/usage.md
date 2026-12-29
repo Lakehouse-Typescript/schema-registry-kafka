@@ -58,6 +58,13 @@ replication factor (three by default) and the live broker count. See the
 
 ## Validate application values
 
+For Avro, use a JavaScript integer in the signed 32-bit range for `int`
+and a `bigint` for the full signed 64-bit range of `long`. Omit a field
+to use its schema default. In a union, pass `Uint8Array` for binary data
+and a `Map` with string keys for a map. For plain records, the encoder
+chooses the first branch that accepts every supplied field. You can also
+select a branch explicitly, for example `{ Order: { id: 1, total: 300 } }`.
+
 JSON Schema validation runs on the serialized JSON document. Dates become
 ISO strings, and custom `toJSON()` methods run once during encoding. The
 decoder checks the same schema and references before calling your parser.

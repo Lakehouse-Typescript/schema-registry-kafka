@@ -29,6 +29,42 @@ const longType = types.LongType.__with({
   compare: (left: bigint | number, right: bigint | number): number => left < right ? -1 : left > right ? 1 : 0,
 });
 
+// avsc fills ordinary objects by assignment when reading maps and copying
+// defaults. Use own keys throughout so a literal "__proto__" survives both.
+interface MapReader {
+  readLong(): number;
+  skipLong(): void;
+  readString(): string | undefined;
+}
+
+class DatumMapType extends types.MapType {
+  _read(reader: MapReader): Record<string, unknown> {
+    const result = Object.create(null) as Record<string, unknown>;
+    const values = this.valuesType as { _read(reader: MapReader): unknown };
+    for (let count = reader.readLong(); count !== 0; count = reader.readLong()) {
+      if (!Number.isSafeInteger(count)) {throw new AvroDatumError('Invalid Avro map count');}
+      if (count < 0) {
+        count = -count;
+        reader.skipLong(); // Sized blocks carry the byte length after the count.
+      }
+      for (let i = 0; i < count; i++) {
+        const key = reader.readString();
+        if (key === undefined) {throw new AvroDatumError('Truncated Avro map key');}
+        result[key] = values._read(reader);
+      }
+    }
+    return result;
+  }
+
+  _copy(value: unknown, options?: unknown): Record<string, unknown> {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new AvroDatumError('Expected an Avro map');
+    }
+    const values = this.valuesType as { _copy(entry: unknown, options?: unknown): unknown };
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, values._copy(entry, options)]));
+  }
+}
+
 function toAvroValue(value: unknown, active = new Set<object>()): unknown {
   if (value instanceof Uint8Array) {return Buffer.from(value);}
   if (typeof value !== 'object' || value === null) {return value;}
@@ -37,7 +73,7 @@ function toAvroValue(value: unknown, active = new Set<object>()): unknown {
   try {
     if (Array.isArray(value)) {return value.map((entry) => toAvroValue(entry, active));}
     if (value instanceof Map) {
-      return Object.fromEntries([...value].map(([key, entry]: [unknown, unknown]) => {
+      return new Map([...value].map(([key, entry]: [unknown, unknown]) => {
         if (typeof key !== 'string') {throw new AvroDatumError('Avro map keys must be strings');}
         return [key, toAvroValue(entry, active)];
       }));
@@ -50,13 +86,16 @@ function toAvroValue(value: unknown, active = new Set<object>()): unknown {
 
 function prepareUnions(type: InstanceType<typeof Type>, value: unknown): unknown {
   if (type instanceof types.WrappedUnionType || type instanceof types.UnwrappedUnionType) {
-    if (value === null) {return value;}
+    if (value === null || value === undefined) {return value;}
+    let rejected: unknown = {};
     if (type instanceof types.WrappedUnionType && typeof value === 'object' && value !== null) {
       const keys = Object.keys(value);
       const branch = keys.length === 1 ? type.types.find((entry) => entry.branchName === keys[0]) : undefined;
       if (branch) {
         const child = prepareUnions(branch, (value as Record<string, unknown>)[keys[0]!]);
-        if (validBranch(branch, child)) {return { [keys[0]!]: child };}
+        const wrapped = { [keys[0]!]: child };
+        if (validBranch(branch, child)) {return wrapped;}
+        rejected = wrapped;
       }
     }
     for (const branch of type.types) {
@@ -65,25 +104,31 @@ function prepareUnions(type: InstanceType<typeof Type>, value: unknown): unknown
       return type instanceof types.WrappedUnionType && branch.branchName !== 'null'
         ? { [branch.branchName!]: child } : child;
     }
-    return value;
+    return rejected;
   }
-  if (type.typeName === 'int' && (typeof value === 'bigint' || typeof value === 'symbol')) {return undefined;}
+  // avsc treats undefined as a request for a field default. Null fails the
+  // int check cleanly and still lets a later long branch accept a bigint.
+  if (type.typeName === 'int' && value !== undefined && typeof value !== 'number') {return null;}
   if (type instanceof types.ArrayType && Array.isArray(value)) {
     return value.map((entry) => prepareUnions(type.itemsType, entry));
   }
-  if (type instanceof types.MapType && typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, prepareUnions(type.valuesType as InstanceType<typeof Type>, entry)]));
+  if (type instanceof types.MapType && typeof value === 'object' && value !== null) {
+    if (value instanceof Uint8Array || Array.isArray(value)) {return null;}
+    const entries = value instanceof Map ? [...value] : Object.entries(value);
+    return Object.fromEntries(entries.map(([key, entry]) => [key, prepareUnions(type.valuesType as InstanceType<typeof Type>, entry)]));
   }
-  if (type instanceof types.RecordType && typeof value === 'object' && value !== null && !Array.isArray(value)) {
+  if (type instanceof types.RecordType && typeof value === 'object' && value !== null) {
+    if (value instanceof Uint8Array || value instanceof Map || Array.isArray(value)) {return null;}
     const fields = new Map(type.fields.map((field) => [field.name, field.type]));
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) =>
-      [key, fields.has(key) ? prepareUnions(fields.get(key)!, entry) : entry]));
+    const entries = Object.entries(value);
+    if (entries.some(([key]) => !fields.has(key))) {return null;}
+    return Object.fromEntries(entries.map(([key, entry]) => [key, prepareUnions(fields.get(key)!, entry)]));
   }
   return value;
 }
 
 function validBranch(type: InstanceType<typeof Type>, value: unknown): boolean {
-  try {return type.isValid(value);}
+  try {return type.isValid(value, { noUndeclaredFields: true });}
   catch {return false;}
 }
 
@@ -115,8 +160,12 @@ function plainAvroValue(type: InstanceType<typeof Type>, value: unknown): unknow
 export function compileAvroDatum(schema: unknown): AvroDatum {
   const type = Type.forSchema(schema as Parameters<typeof Type.forSchema>[0], {
     registry: { long: longType },
-    typeHook: (input) => typeof input === 'object' && !Array.isArray(input) && 'type' in input &&
-      input.type === 'long' ? longType : undefined,
+    typeHook: (input, options) => {
+      if (typeof input !== 'object' || Array.isArray(input) || !('type' in input)) {return undefined;}
+      if (input.type === 'long') {return longType;}
+      if (input.type === 'map') {return new DatumMapType(input, options);}
+      return undefined;
+    },
     wrapUnions: 'always',
     omitRecordMethods: true,
   });
