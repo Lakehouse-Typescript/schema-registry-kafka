@@ -1,20 +1,28 @@
 import avsc from 'avsc';
+import { logicalConflict, logicalName } from './avro-logical-reader.js';
 
 const { Type, types } = avsc;
 
 export interface AvroDatum {
+  readonly type: InstanceType<typeof Type>;
+  readonly logicalTypes: ReadonlyMap<avsc.Type, string>;
   encode(value: unknown): Uint8Array;
-  decode(bytes: Uint8Array): unknown;
+  decode(bytes: Uint8Array, writer?: AvroDatum): unknown;
 }
 
 export class AvroDatumError extends Error {
   override readonly name = 'AvroDatumError';
 }
 
+export function assertAvroLogicalReader(writer: AvroDatum, reader: AvroDatum): void {
+  const conflict = logicalConflict(writer, reader);
+  if (conflict) throw new AvroDatumError('Incompatible Avro logical types: ' + conflict);
+}
+
 const minimumLong = -(1n << 63n);
 const maximumLong = (1n << 63n) - 1n;
 
-const longType = types.LongType.__with({
+const longMethods = {
   fromBuffer: (bytes: Buffer): bigint => bytes.readBigInt64LE(),
   toBuffer: (value: bigint | number): Buffer => {
     const bytes = Buffer.allocUnsafe(8);
@@ -27,7 +35,8 @@ const longType = types.LongType.__with({
     (typeof value === 'bigint' || typeof value === 'number' && Number.isSafeInteger(value)) &&
     BigInt(value) >= minimumLong && BigInt(value) <= maximumLong,
   compare: (left: bigint | number, right: bigint | number): number => left < right ? -1 : left > right ? 1 : 0,
-});
+};
+const longType = types.LongType.__with(longMethods);
 
 // avsc fills ordinary objects by assignment when reading maps and copying
 // defaults. Use own keys throughout so a literal "__proto__" survives both.
@@ -158,10 +167,21 @@ function plainAvroValue(type: InstanceType<typeof Type>, value: unknown): unknow
 }
 
 export function compileAvroDatum(schema: unknown): AvroDatum {
+  const logicalTypes = new Map<avsc.Type, string>();
   const type = Type.forSchema(schema as Parameters<typeof Type.forSchema>[0], {
     registry: { long: longType },
     typeHook: (input, options) => {
       if (typeof input !== 'object' || Array.isArray(input) || !('type' in input)) {return undefined;}
+      if ('logicalType' in input) {
+        const annotation = logicalName(input);
+        if (annotation) {
+          // Give each annotation its own physical type, including bigint longs.
+          const { logicalType: _, ...physical } = input;
+          const leaf = input.type === 'long' ? types.LongType.__with(longMethods) : Type.forSchema(physical, options);
+          logicalTypes.set(leaf, annotation);
+          return leaf;
+        }
+      }
       if (input.type === 'long') {return longType;}
       if (input.type === 'map') {return new DatumMapType(input, options);}
       return undefined;
@@ -169,7 +189,10 @@ export function compileAvroDatum(schema: unknown): AvroDatum {
     wrapUnions: 'always',
     omitRecordMethods: true,
   });
+  // A resolver holds both schemas. Let it expire with either compiled datum.
+  const resolvers = new WeakMap<AvroDatum, ReturnType<typeof type.createResolver>>();
   return {
+    type, logicalTypes,
     encode(value: unknown): Uint8Array {
       const converted = prepareUnions(type, toAvroValue(value));
       let invalidPath: string[] | undefined;
@@ -180,9 +203,23 @@ export function compileAvroDatum(schema: unknown): AvroDatum {
       try {return type.toBuffer(converted);}
       catch (cause) {throw new AvroDatumError('Unable to encode Avro value', { cause });}
     },
-    decode(bytes: Uint8Array): unknown {
+    decode(bytes: Uint8Array, writer?: AvroDatum): unknown {
+      let resolver;
+      if (writer && writer.type !== type) {
+        resolver = resolvers.get(writer);
+        if (!resolver) {
+          assertAvroLogicalReader(writer, this);
+          try {
+            resolver = type.createResolver(writer.type);
+            resolvers.set(writer, resolver);
+          } catch (cause) {
+            throw new AvroDatumError('Incompatible Avro reader schema', { cause });
+          }
+        }
+      }
       try {
-        return plainAvroValue(type, type.fromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)));
+        const input = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        return plainAvroValue(type, type.fromBuffer(input, resolver));
       } catch (cause) {
         throw new AvroDatumError('Unable to decode Avro value', { cause });
       }

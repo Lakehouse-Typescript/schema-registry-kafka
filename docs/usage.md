@@ -42,6 +42,43 @@ const record = decodeConfluentFrame(frame, true);
 console.log(record.schemaId, record.indexes, [...record.payload]); // 7 [0] [8, 42]
 ```
 
+## Pin a reader or writer version
+
+Use two registered versions of `orders-value`. Version 1 has a string `id`.
+Version 2 adds a string `currency` with a default of `EUR`. Read the original
+event through version 2 and publish the upgraded value.
+
+```ts
+const subject = 'orders-value';
+const reader = { subject, version: 2 };
+const old = await serde.encodeVersion(subject, 1, { id: 'order-1' });
+const order = await serde.decode(old, { reader });
+if (order) {
+  console.log(order.schemaId, order.reader, order.value);
+  const upgraded = await serde.encodeVersion(subject, reader.version, order.value);
+}
+```
+
+`schemaId` identifies the writer. `reader` contains the selected subject,
+version and schema ID. Versions are positive integers. The serializer shares
+concurrent lookups for a given subject and version, and retries failed lookups
+on the next call. `encodeVersion` uses read access to the registered schema.
+The default writer lookup context comes from the reader subject. Supply
+`subject` alongside `reader` to choose a different writer context.
+
+- Avro resolves fields by name and reader aliases, applies defaults and
+  preserves exact long values as `bigint`. Keep decimal precision, scale and
+  declared time units consistent across versions. See
+  [Avro schema resolution](https://avro.apache.org/docs/1.12.0/specification/#schema-resolution).
+- Protobuf resolves the writer's index path to a fully qualified message
+  name and matches reader fields by number. Use compatible field types,
+  cardinality and map keys. To forward unknown fields, edit the decoded
+  object directly and pass its `messageName` in the writer options.
+- JSON validates the document against both schemas. An application
+  `validate` callback receives the resolved value after both checks.
+
+A Kafka tombstone passes through as `null` and skips registry lookups.
+
 ## Store schemas in Kafka
 
 Follow the [single-broker setup](../README.md#store-schemas-in-kafka). The listener defaults to loopback. New topics use the smaller of the requested

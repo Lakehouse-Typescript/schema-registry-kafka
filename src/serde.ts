@@ -4,13 +4,15 @@ import { Ajv, type ValidateFunction } from 'ajv';
 import { Ajv2019 } from 'ajv/dist/2019.js';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
-import { compileProtoFiles, includeWellKnownImports, parseProto } from 'buffers-protocol/compiler';
+import { includeWellKnownImports } from 'buffers-protocol/compiler';
+import { parseRegistryProto as parseProto } from './protobuf-dialect.js';
 import { decodeMessage, encodeMessage, ExtensionSet, resolveMessageDescriptor, unknownFieldsSymbol } from 'buffers-protocol/runtime';
 import type { ProtoFile, ProtoMessage, SchemaDescriptor } from 'buffers-protocol';
-import { compileAvroDatum, type AvroDatum } from './avro-datum.js';
+import { assertAvroLogicalReader, compileAvroDatum, type AvroDatum } from './avro-datum.js';
 import { expandAvroReferences, type AvroReferenceDefinition } from './avro-references.js';
 import { protobufSourceToText } from './protobuf-source.js';
-import { includeLogicalProtoImports, prepareProtoFiles, withoutSchemaTagOptions } from './protobuf-imports.js';
+import { compileRegistryProto, includeLogicalProtoImports } from './protobuf-imports.js';
+import { checkProtobufReader } from './protobuf-reader.js';
 import { normalizeProtobufValue } from './protobuf-value.js';
 import { parseSchemaJson, stringifySchemaJson } from './schema-registry/schema/schema-json.js';
 import {
@@ -79,7 +81,7 @@ function compileProtobuf(source: string, references: Readonly<Record<string, str
     const files: ProtoFile[] = [root];
     for (const [name, text] of Object.entries(references)) files.push(parseProto(protobufSourceToText(text), name));
     const included = includeWellKnownImports(includeLogicalProtoImports(files));
-    const schema = compileProtoFiles(prepareProtoFiles(included.map((file) => withoutSchemaTagOptions(file))));
+    const schema = compileRegistryProto(included);
     const messages: ProtoMessageInfo[] = [];
     const collect = (declarations: readonly ProtoMessage[], prefix: string, parents: readonly number[]): void => {
       declarations.forEach((message, index) => {
@@ -111,12 +113,24 @@ export function encodeProtobufDatum(
 export function decodeProtobufDatum(
   source: string, bytes: Uint8Array, indexes: readonly number[], references: Readonly<Record<string, string>> = {},
 ): { value: Record<string, unknown>; messageName: string } {
-  const compiled = compileProtobuf(source, references);
-  const message = compiled.messages.find((item) =>
+  const writer = compileProtobuf(source, references);
+  return readProtobuf(writer, writer, bytes, indexes);
+}
+
+function readProtobuf(writer: CompiledProto, reader: CompiledProto, bytes: Uint8Array, indexes: readonly number[]) {
+  const message = writer.messages.find((item) =>
     item.indexes.length === indexes.length && item.indexes.every((value, index) => value === indexes[index]));
   if (!message) throw new SchemaFrameError('Protobuf message indexes do not match the schema');
+  if (reader !== writer) {
+    if (!reader.messages.some(item => item.name === message.name)) {
+      throw new SchemaFrameError('Protobuf reader lacks message ' + message.name);
+    }
+    checkProtobufReader(writer.schema, reader.schema, message.name);
+    // Dropped fields become opaque bytes to the reader. Check the original contract first.
+    decodeMessage(writer.schema, message.name, bytes);
+  }
   return {
-    value: plainProtobufValue(decodeMessage(compiled.schema, message.name, bytes)) as Record<string, unknown>,
+    value: plainProtobufValue(decodeMessage(reader.schema, message.name, bytes)) as Record<string, unknown>,
     messageName: message.name,
   };
 }
@@ -209,17 +223,59 @@ export interface SchemaRegistrySerdeOptions {
   cacheSize?: number;
 }
 
+export interface SchemaVersionSelection {
+  readonly subject: string;
+  readonly version: number;
+}
+
+export interface SchemaDecodeOptions {
+  /** Subject used to resolve the writer ID within its registry context. */
+  readonly subject?: string;
+  /** Resolve every event against this fixed reader version. */
+  readonly reader?: SchemaVersionSelection;
+}
+
+interface PinnedSchema {
+  readonly id: number;
+  readonly schema: LoadedSchema;
+}
+
+function checkVersion(subject: string, version: number): void {
+  if (typeof subject !== 'string' || !subject.trim()) throw new TypeError('Expected a schema subject');
+  if (!Number.isInteger(version) || version < 1 || version > 0x7fff_ffff) {
+    throw new RangeError('Expected a positive schema version');
+  }
+}
+
+function loadCached<T>(
+  entries: Map<string, Promise<T>>, key: string, limit: number, load: () => Promise<T>,
+): Promise<T> {
+  const hit = entries.get(key);
+  if (hit) {
+    entries.delete(key);
+    entries.set(key, hit);
+    return hit;
+  }
+  const pending = load();
+  if (entries.size >= limit) entries.delete(entries.keys().next().value!);
+  entries.set(key, pending);
+  void pending.catch(() => { if (entries.get(key) === pending) entries.delete(key); });
+  return pending;
+}
+
 export interface DecodedMessage<T = unknown> {
   schemaId: number;
   schemaType: SchemaType;
   value: T;
   messageName?: string;
+  reader?: SchemaVersionSelection & { readonly id: number };
 }
 
 /** Register and decode Confluent framed messages using the schema ID in each message. */
 export class SchemaRegistrySerde {
   private readonly registrations = new Map<string, Promise<number>>();
   private readonly schemas = new Map<string, Promise<LoadedSchema>>();
+  private readonly versions = new Map<string, Promise<PinnedSchema>>();
   private readonly cacheSize: number;
 
   constructor(private readonly client: RegistryAccess, options: SchemaRegistrySerdeOptions = {}) {
@@ -234,18 +290,22 @@ export class SchemaRegistrySerde {
   ): Promise<Uint8Array | null> {
     if (value === null) return null;
     const key = JSON.stringify([subject, request]);
-    let registration = this.registrations.get(key);
-    if (!registration) {
-      registration = this.client.registerSchema(subject, request).then(({ id }) => id);
-      if (this.registrations.size >= this.cacheSize) this.registrations.delete(this.registrations.keys().next().value!);
-      this.registrations.set(key, registration);
-      const current = registration;
-      void registration.catch(() => {
-        if (this.registrations.get(key) === current) this.registrations.delete(key);
-      });
-    }
-    const id = await registration;
-    const schema = await this.load(id, subject);
+    const id = await loadCached(this.registrations, key, this.cacheSize,
+      () => this.client.registerSchema(subject, request).then(({ id }) => id));
+    return this.write(id, await this.load(id, subject), value, options.messageName);
+  }
+
+  /** Encode against an already registered version without registering another schema. */
+  async encodeVersion(
+    subject: string, version: number, value: unknown, options: { messageName?: string } = {},
+  ): Promise<Uint8Array | null> {
+    if (value === null) return null;
+    const { messageName } = options;
+    const { id, schema } = await this.version(subject, version);
+    return this.write(id, schema, value, messageName);
+  }
+
+  private write(id: number, schema: LoadedSchema, value: unknown, messageName?: string): Uint8Array {
     if (schema.rawBytes) {
       if (!(value instanceof Uint8Array)) throw new Error('Avro bytes must be a Uint8Array');
       return encodeConfluentFrame(id, value);
@@ -253,7 +313,7 @@ export class SchemaRegistrySerde {
     if (schema.type === 'PROTOBUF') {
       if (typeof value !== 'object' || Array.isArray(value)) throw new Error('Protobuf value must be an object');
       const { payload, indexes } = encodeProtobufDatum(
-        schema.source, value as Record<string, unknown>, options.messageName, schema.references,
+        schema.source, value as Record<string, unknown>, messageName, schema.references,
       );
       return encodeConfluentFrame(id, payload, indexes);
     }
@@ -263,49 +323,69 @@ export class SchemaRegistrySerde {
     return encodeConfluentFrame(id, payload);
   }
 
-  decode<T>(bytes: Uint8Array | null, options: {
-    subject?: string; validate: (value: unknown) => T;
+  decode<T>(bytes: Uint8Array | null, options: SchemaDecodeOptions & {
+    validate: (value: unknown) => T;
   }): Promise<DecodedMessage<Awaited<T>> | null>;
-  decode(bytes: Uint8Array | null, options?: { subject?: string }): Promise<DecodedMessage | null>;
-  async decode(bytes: Uint8Array | null, options: {
-    subject?: string; validate?: (value: unknown) => unknown;
+  decode(bytes: Uint8Array | null, options?: SchemaDecodeOptions): Promise<DecodedMessage | null>;
+  async decode(bytes: Uint8Array | null, options: SchemaDecodeOptions & {
+    validate?: (value: unknown) => unknown;
   } = {}): Promise<DecodedMessage | null> {
     if (bytes === null) return null;
-    const message = await this.decodeMessage(bytes, options);
-    return options.validate ? { ...message, value: await options.validate(message.value) } : message;
+    const { validate, reader: selected, subject = selected?.subject } = options;
+    const id = readConfluentSchemaId(bytes);
+    const selection = selected === undefined ? undefined : { subject: selected.subject, version: selected.version };
+    const pinned = selection && await this.version(selection.subject, selection.version);
+    const writer = pinned && pinned.id === id && subject === selection?.subject
+      ? pinned.schema : await this.load(id, subject);
+    const reader = pinned?.schema ?? writer;
+    if (writer.type !== reader.type) throw new SchemaFrameError('Reader and writer schema types differ');
+    const frame = decodeConfluentFrame(bytes, writer.type === 'PROTOBUF');
+    if (frame.schemaId !== id) throw new SchemaFrameError('Schema ID changed while loading the frame');
+    const message: DecodedMessage = { schemaId: id, schemaType: writer.type, value: undefined };
+    if (selection && pinned) message.reader = { ...selection, id: pinned.id };
+    if (writer.type === 'PROTOBUF') {
+      const compiled = compileProtobuf(writer.source, writer.references);
+      const decoded = readProtobuf(compiled, writer === reader ? compiled : compileProtobuf(reader.source, reader.references),
+        frame.payload, frame.indexes!);
+      message.value = decoded.value;
+      message.messageName = decoded.messageName;
+    } else if (writer.type === 'JSON') {
+      message.value = decodeJsonDatum(writer.source, frame.payload, writer.references);
+      if (reader !== writer) {
+        const check = jsonValidator(reader.source, reader.references);
+        if (!check(message.value)) throw new Error('JSON reader schema validation failed: ' + JSON.stringify(check.errors));
+      }
+    } else if (writer.rawBytes && reader.rawBytes) {
+      if (writer.source !== reader.source) assertAvroLogicalReader(avroDatum(writer.source), avroDatum(reader.source));
+      message.value = new Uint8Array(frame.payload);
+    } else if (reader === writer) {
+      message.value = decodeAvroDatum(writer.source, frame.payload);
+    } else {
+      const original = avroDatum(writer.source);
+      // Confluent top-level bytes omit the Avro length prefix.
+      message.value = avroDatum(reader.source).decode(writer.rawBytes ? original.encode(frame.payload) : frame.payload, original);
+    }
+    if (validate) message.value = await validate(message.value);
+    return message;
   }
 
-  private async decodeMessage(bytes: Uint8Array, options: { subject?: string }): Promise<DecodedMessage> {
-    const id = readConfluentSchemaId(bytes);
-    const schema = await this.load(id, options.subject);
-    const frame = decodeConfluentFrame(bytes, schema.type === 'PROTOBUF');
-    if (schema.rawBytes) return { schemaId: id, schemaType: schema.type, value: new Uint8Array(frame.payload) };
-    if (schema.type === 'PROTOBUF') {
-      const decoded = decodeProtobufDatum(schema.source, frame.payload, frame.indexes!, schema.references);
-      return { schemaId: id, schemaType: schema.type, ...decoded };
-    }
-    const value = schema.type === 'JSON'
-      ? decodeJsonDatum(schema.source, frame.payload, schema.references)
-      : decodeAvroDatum(schema.source, frame.payload);
-    return { schemaId: id, schemaType: schema.type, value };
+  private version(subject: string, version: number): Promise<PinnedSchema> {
+    checkVersion(subject, version);
+    return loadCached(this.versions, JSON.stringify([subject, version]), this.cacheSize, async () => {
+      const response = await this.client.getVersion(subject, version);
+      if (response.version !== version || !Number.isInteger(response.id) || response.id < 0 || response.id > 0x7fff_ffff) {
+        throw new SchemaFrameError('Unexpected version or schema ID from registry');
+      }
+      return { id: response.id, schema: await this.resolve(response, subject) };
+    });
   }
 
   private load(id: number, subject?: string): Promise<LoadedSchema> {
     const context = subject?.match(/^:([^:]*):/u)?.[1] ?? '.';
     const key = JSON.stringify([context === '' ? '.' : context, id]);
-    let pending = this.schemas.get(key);
-    if (!pending) {
-      pending = this.client.getSchemaById(id, subject === undefined ? {} : { subject })
-        .then((response) => this.resolve(response, subject));
-      if (this.schemas.size >= this.cacheSize) this.schemas.delete(this.schemas.keys().next().value!);
-      this.schemas.set(key, pending);
-      const current = pending;
-      void pending.catch(() => { if (this.schemas.get(key) === current) this.schemas.delete(key); });
-    } else {
-      this.schemas.delete(key);
-      this.schemas.set(key, pending);
-    }
-    return pending;
+    return loadCached(this.schemas, key, this.cacheSize, () =>
+      this.client.getSchemaById(id, subject === undefined ? {} : { subject })
+        .then((response) => this.resolve(response, subject)));
   }
 
   private async resolve(response: SchemaLookupResponse, subject?: string): Promise<LoadedSchema> {

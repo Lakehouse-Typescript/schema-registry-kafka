@@ -14,6 +14,9 @@ Options
 
 Environment variables beginning with SCHEMA_REGISTRY_ configure authentication,
 TLS and Kafka connections. Command line options take precedence.
+
+Example:
+  schema-registry-kafka --storage memory --listeners http://127.0.0.1:8081
 `;
 
 export function parseCliOptions(args: string[], env: NodeJS.ProcessEnv): {

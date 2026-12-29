@@ -11,6 +11,7 @@
 
 - Use `SchemaRegistrySerde` to encode Avro, JSON Schema and Protobuf values with Confluent framing.
 - Decode each record with its embedded schema ID so a consumer can read several schema versions.
+- [Pin a reader or writer version](docs/usage.md#pin-a-reader-or-writer-version) and retain the original writer ID for each record.
 
 ## Work with application types
 

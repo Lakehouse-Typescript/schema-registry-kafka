@@ -1,5 +1,6 @@
-import { includeLogicalProtoImports, prepareProtoFiles, withoutSchemaTagOptions } from '../../protobuf-imports.js';
-import { compileProtoFiles, includeWellKnownImports, parseProto } from 'buffers-protocol/compiler';
+import { compileRegistryProto, includeLogicalProtoImports } from '../../protobuf-imports.js';
+import { includeWellKnownImports } from 'buffers-protocol/compiler';
+import { parseRegistryProto as parseProto } from '../../protobuf-dialect.js';
 import type {
   ProtoDeclaration,
   ProtoEnum,
@@ -942,7 +943,7 @@ export class ProtobufSchemaProvider implements SchemaProvider {
     let files: readonly ProtoFile[];
     try {
       files = includeWellKnownImports(includeLogicalProtoImports(referencedProtoFiles(references, file)));
-      compileProtoFiles(prepareProtoFiles(files.map((entry) => withoutSchemaTagOptions(entry))));
+      compileRegistryProto(files);
     } catch (cause) {
       throw invalidSchema(`Invalid Protocol Buffers schema: ${cause instanceof Error ? cause.message : String(cause)}`);
     }

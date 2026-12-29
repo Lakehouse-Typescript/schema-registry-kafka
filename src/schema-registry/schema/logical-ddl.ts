@@ -1,6 +1,6 @@
 import { invalidSchema } from '../domain/errors.js';
 import type { SchemaType } from '../domain/types.js';
-import { parseProto } from 'buffers-protocol/compiler';
+import { parseRegistryProto } from '../../protobuf-dialect.js';
 import type { ProtoDeclaration } from 'buffers-protocol';
 import type { ResolvedSchemaReference } from './provider.js';
 import { logicalCheckRule } from './logical-check.js';
@@ -908,7 +908,7 @@ function protobufSchema(root: LogicalType, named: Map<string, LogicalType>, refe
       collectProtoReferences(reference.references);
       if (reference.schemaType !== 'PROTOBUF') {continue;}
       try {
-        const file = parseProto(reference.schema, reference.name);
+        const file = parseRegistryProto(reference.schema, reference.name);
         collectProtoTypes(file.declarations, file.packageName ?? '', reference.name);
       } catch { continue; }
     }

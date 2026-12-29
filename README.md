@@ -1,6 +1,6 @@
-# Kafka Schema Registry — Avro, JSON Schema and Protobuf in TypeScript
+# Kafka Schema Registry
 
-Register schemas over HTTP and exchange Confluent-framed Kafka records. Use the TypeScript client and serializer with a registry in memory or store schema versions in Kafka.
+Give each Kafka record a schema ID so consumers can look up the schema its producer used. The registry handles Avro, JSON Schema and Protobuf over HTTP. The TypeScript client reads and writes records in the Confluent wire format.
 
 Node.js 22.15+ · [`schema-registry-kafka` on npm](https://www.npmjs.com/package/schema-registry-kafka) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Serialization and integration guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -8,18 +8,24 @@ Node.js 22.15+ · [`schema-registry-kafka` on npm](https://www.npmjs.com/package
 
 ## Quick start
 
-Start an in-memory registry in a new directory.
+Start with an in-memory registry in a new directory. You can switch to Kafka storage when you want schema versions to survive restarts.
 
 ```sh
 npm install schema-registry-kafka
 npx schema-registry-kafka --storage memory
 ```
 
-In a second terminal, run `curl --fail http://127.0.0.1:8081/subjects`. A fresh registry returns `[]`.
+Leave the registry running. In a second terminal, list the registered subjects.
+
+```sh
+curl --fail http://127.0.0.1:8081/subjects
+```
+
+A fresh registry returns `[]`.
 
 ## Serialize records
 
-Save this as `order.mts` in the same directory and run `node --experimental-strip-types order.mts`. The serializer registers an Avro schema, encodes an order and reads it back using the schema ID in the record.
+Save this as `order.mts` next to your installation and run `node --experimental-strip-types order.mts`. Encoding the order registers its Avro schema under `orders-value`. Decoding it looks up the schema by ID.
 
 ```ts
 import { SchemaRegistryClient } from 'schema-registry-kafka/client';
@@ -39,7 +45,11 @@ const decoded = await serde.decode(bytes);
 console.log(decoded?.schemaId, decoded?.value);
 ```
 
-Expect `1 { id: 'order-1' }`. Run the subjects query again to see `orders-value`. Use Ctrl+C in the first terminal to stop the registry.
+The program prints `1 { id: 'order-1' }`. The leading `1` is the schema ID assigned by the fresh registry.
+
+Run the subjects query again to see `orders-value`. Press Ctrl+C in the first terminal to stop the registry.
+
+Read events from several producers with [one pinned reader version](docs/usage.md#pin-a-reader-or-writer-version). The result includes both the original writer ID and the reader version.
 
 ## Store schemas in Kafka
 

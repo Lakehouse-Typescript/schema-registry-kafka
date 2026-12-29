@@ -1,4 +1,6 @@
-import { parseProto } from 'buffers-protocol/compiler';
+import { projectDescriptorOptions } from './protobuf-dialect.js';
+import { normalizeMetaOptions } from './protobuf-meta-options.js';
+import { compileProtoFiles, parseProto } from 'buffers-protocol/compiler';
 import type { ProtoDeclaration, ProtoFile, ProtoMessage } from 'buffers-protocol';
 
 const logicalProtoSources = new Map<string, string>([
@@ -26,9 +28,33 @@ export function includeLogicalProtoImports(files: readonly ProtoFile[]): ProtoFi
   return result;
 }
 
-// The compiler models extension declarations as proto2. Protobuf also permits
-// custom options in proto3, so compile those declarations in a separate file.
-export function prepareProtoFiles(files: readonly ProtoFile[]): ProtoFile[] {
+/** Keep the source AST intact for canonical text and descriptor output. */
+export function compileRegistryProto(files: readonly ProtoFile[]) {
+  const input = files.map(file => {
+    const copy = withoutSchemaTagOptions(file);
+    const prepared = copy.syntax === 'proto3' ? copy : projectDescriptorOptions(copy);
+    if (prepared.imports.length < 2) return prepared;
+    const seen = new Set<string>();
+    const imports = prepared.imports.filter(({ modifier, path }) => {
+      const key = modifier + ':' + path;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    return { ...prepared, imports };
+  });
+  try {
+    return compileProtoFiles(input);
+  } catch (cause) {
+    // Earlier runtimes require a proto2 file for custom option declarations.
+    // Native support preserves the declaring message's lexical scope.
+    if (!(cause instanceof Error) ||
+      !cause.message.includes('Extension declarations are available in Proto2 syntax and Editions.')) throw cause;
+    return compileProtoFiles(extractProto3Options(input));
+  }
+}
+
+function extractProto3Options(files: readonly ProtoFile[]): ProtoFile[] {
   const result: ProtoFile[] = [];
   const names = new Set(files.map((file) => file.sourceName));
   for (const file of files) {
@@ -81,7 +107,7 @@ export function withoutSchemaTagOptions<T>(value: T): T {
         (entry as { path?: unknown }).path !== protobufMetaImport || keepMetaImport).map(withoutSchemaTagOptions)];
     }
     if (key === 'options' && Array.isArray(child)) {
-      return [key, child.filter((entry) => !isSchemaTagOption(entry)).map(withoutSchemaTagOptions)];
+      return [key, normalizeMetaOptions(child.filter((entry) => !isSchemaTagOption(entry)).map(withoutSchemaTagOptions))];
     }
     return [key, withoutSchemaTagOptions(child)];
   })) as T;

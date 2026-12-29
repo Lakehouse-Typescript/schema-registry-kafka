@@ -177,6 +177,13 @@ function optionMessage(type: string, options: readonly ProtoOption[], metaName?:
   for (const fieldName of allowed) {
     const field = descriptor.fieldsByName.get(fieldName);
     if (!field) {continue;}
+    if (fieldName === 'features') {
+      // Compiler releases expose FeatureSet as either an aggregate or dotted options.
+      const entries = options.flatMap(({ name, value }) => name === 'features' ? aggregateEntries(value) ?? []
+        : name.startsWith('features.') ? [{ name: name.slice('features.'.length), value }] : []);
+      if (entries.length) {assignFieldValue(values, field, { entries });}
+      continue;
+    }
     const found = options.filter((option) => optionName(option.name) === fieldName);
     if (found.length === 0) {continue;}
     if (field.label === 'repeated') {
