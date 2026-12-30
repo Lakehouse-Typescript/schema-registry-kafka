@@ -84,6 +84,45 @@ test('promotes raw Confluent bytes to text and resolves a reader union', async (
   await assert.rejects(serde.decode(input, { reader: { ...reader, version: 4 } }), /Incompatible Avro/);
 });
 
+test('pinned Avro readers resolve literal field names, aliases and nested defaults independently', async () => {
+  const writerFields = [
+    { name: '__proto__', type: 'int' },
+    { name: '__avro_field___proto__', type: 'string' },
+    { name: 'constructor', type: 'int' },
+    { name: 'toString', type: 'string' },
+    { name: 'old', type: 'string' },
+    { name: 'hasOwnProperty', type: 'boolean' },
+  ];
+  const nested = { type: 'record', name: 'DefaultRow', fields: [
+    { name: '__proto__', type: 'string' }, { name: 'constructor', type: 'int', default: 9 },
+  ] };
+  const after = record([
+    { name: 'label', aliases: ['toString'], type: 'string' },
+    { name: 'valueOf', aliases: ['old'], type: 'string' },
+    { name: 'constructor', type: 'long' },
+    { name: '__avro_field___proto__', type: 'string' },
+    { name: 'original', aliases: ['__proto__'], type: 'long' },
+    { name: 'meta', type: nested, default: { ['__proto__']: 'initial' } },
+    { name: 'tags', type: { type: 'map', values: 'DefaultRow' },
+      default: { ['__proto__']: { ['__proto__']: 'tag' } } },
+  ]);
+  const { serde } = fixtures('AVRO', [record(writerFields), after]);
+  const data = { ['__proto__']: 11, __avro_field___proto__: 'separate', constructor: 42,
+    toString: 'cold', old: 'shipment', hasOwnProperty: true };
+  const frame = await serde.encodeVersion('orders', 1, data);
+  assert.deepEqual((await serde.decode(frame)).value, data);
+  const expected = { label: 'cold', valueOf: 'shipment', constructor: 42n, __avro_field___proto__: 'separate',
+    original: 11n, meta: { ['__proto__']: 'initial', constructor: 9 },
+    tags: { ['__proto__']: { ['__proto__']: 'tag', constructor: 9 } } };
+  const first = (await serde.decode(frame, { reader })).value;
+  assert.deepEqual(first, expected);
+  first.meta.__proto__ = 'changed';
+  first.tags.__proto__.constructor = 7;
+  assert.deepEqual((await serde.decode(frame, { reader })).value, expected);
+  const next = await serde.encodeVersion('orders', 2, expected);
+  assert.deepEqual((await serde.decode(next)).value, expected);
+});
+
 test('Protobuf resolves writer indexes by full name and keeps unknown fields on edits', async () => {
   const { serde } = fixtures('PROTOBUF', [
     'syntax="proto3"; package shop; message Order {message Line {int32 old_price=1; string comment=2;}}',
@@ -173,4 +212,74 @@ test('the registry and the binary codec accept identical imports and scoped prot
   assert.deepEqual((await serde.decode(frame)).value, { id: 'A' });
   const invalid = fixtures('PROTOBUF', [schema.replace('string id', 'Missing id')]);
   await assert.rejects(invalid.serde.encodeVersion('orders', 1, { id: 'A' }), /Missing/);
+});
+
+test('numeric promotion preserves negative long signs and rounds directly to a binary32 reader', async () => {
+  const schema = type => record([{ name: 'metrics', type: { type: 'array', items: ['null', type] } }]);
+  const { serde } = fixtures('AVRO', ['long', 'float', 'double', 'int'].map(schema));
+  const base = 1n << 62n;
+  const half = 1n << 38n;
+  const input = [-(1n << 63n), -9007199254740993n, null, -base - half - 1n,
+    base + half, base + half + 1n, base + 3n * half, (1n << 63n) - 1n];
+  const encoded = await serde.encodeVersion('orders', 1, { metrics: input });
+  const f32 = await serde.decode(encoded, { reader });
+  assert.deepEqual(f32.value.metrics, [
+    -(2 ** 63), -(2 ** 53), null, Number(-base - 2n * half),
+    Number(base), Number(base + 2n * half), Number(base + 4n * half), 2 ** 63,
+  ]);
+  const f64 = await serde.decode(encoded, { reader: { ...reader, version: 3 } });
+  assert.deepEqual(f64.value.metrics, input.map(value => value === null ? null : Number(value)));
+  const ints = await serde.encodeVersion('orders', 4, { metrics: [16777217, -16777217, 2147483647] });
+  assert.deepEqual((await serde.decode(ints, { reader })).value.metrics, [16777216, -16777216, 2147483648]);
+});
+
+test('string writers require valid UTF-8 when a pinned reader requests binary data', async () => {
+  const { serde } = fixtures('AVRO', ['"string"', '"bytes"']);
+  const value = '\uFEFF🧊\u0000\uFFFD';
+  const frame = await serde.encodeVersion('orders', 1, value);
+  assert.deepEqual((await serde.decode(frame, { reader })).value, new Uint8Array(Buffer.from(value)));
+  await assert.rejects(serde.decode(encodeConfluentFrame(101, Uint8Array.of(2, 255)), { reader }), /UTF-8/);
+});
+
+test('a projected Avro writer field still validates its encoding before and after retained fields', async () => {
+  const id = { name: 'id', type: 'long' };
+  for (const [type, bytes, expected] of [
+    ['boolean', [2], /Invalid Avro boolean/],
+    ['int', [128, 128, 128, 128, 16], /Invalid Avro int/],
+    ['long', [...Array(9).fill(128), 2], /Invalid Avro long/],
+    [{ type: 'enum', name: 'Priority', symbols: ['LOW', 'HIGH'] }, [4], /Invalid Avro enum/],
+    ['string', [2, 255], /UTF-8/],
+    ['string', [1], /text length/],
+    [['null', 'string'], [2, 2, 255], /UTF-8/],
+    [{ type: 'map', values: 'long' }, [2, 2, 255, 0, 0], /UTF-8/],
+    [{ type: 'map', values: 'string' }, [1, 8, 2, 65, 2, 255, 0], /UTF-8/],
+    [{ type: 'array', items: 'string' }, [1, 4, 2, 255, 0], /UTF-8/],
+    [{ type: 'array', items: 'int' }, [1, 0, 2, 0], /block size/],
+  ]) {
+    const dropped = { name: 'old', type };
+    for (const first of [true, false]) {
+      const fields = first ? [dropped, id] : [id, dropped];
+      const raw = first ? [...bytes, 2] : [2, ...bytes];
+      const { serde } = fixtures('AVRO', [record(fields), record([id])]);
+      const frame = encodeConfluentFrame(101, Uint8Array.from(raw));
+      await assert.rejects(serde.decode(frame, { reader }), expected);
+    }
+  }
+});
+
+test('projected Avro collections preserve alignment across sized, ordinary and zero-width blocks', async () => {
+  const id = { name: 'id', type: 'long' };
+  const { serde } = fixtures('AVRO', [record([
+    { name: 'empty', type: { type: 'array', items: 'null' } },
+    { name: 'details', type: { type: 'map', values: { type: 'array', items: ['null', 'string'] } } },
+    { name: 'extra', type: 'long' },
+    id,
+  ]), record([id])]);
+  const frame = await serde.encodeVersion('orders', 1, {
+    empty: [null, null, null], details: { '\uFEFFa': [null, '\u0000', '🧊\uFFFD'] },
+    extra: -(1n << 63n), id: 9007199254740993n,
+  });
+  assert.deepEqual((await serde.decode(frame, { reader })).value, { id: 9007199254740993n });
+  const blocks = Uint8Array.of(5, 0, 2, 0, 1, 6, 2, 65, 0, 2, 2, 66, 0, 0, 2, 4);
+  assert.deepEqual((await serde.decode(encodeConfluentFrame(101, blocks), { reader })).value, { id: 2n });
 });

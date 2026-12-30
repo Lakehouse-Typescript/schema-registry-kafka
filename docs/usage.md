@@ -102,6 +102,17 @@ and a `Map` with string keys for a map. For plain records, the encoder
 chooses the first branch that accepts every supplied field. You can also
 select a branch explicitly, for example `{ Order: { id: 1, total: 300 } }`.
 
+Avro record fields such as `__proto__` and `constructor` round-trip as
+own properties, including in reader aliases and nested defaults.
+Avro text and map keys preserve a leading byte order mark, embedded
+zeroes and literal replacement characters. Use `Uint8Array` with `bytes`
+for opaque binary data. The reader checks UTF-8 when promoting bytes to
+text and verifies the declared lengths of sized array and map blocks.
+Writer fields omitted by a pinned reader retain their text, integer,
+boolean, enum and collection checks during projection.
+A pinned `float` reader rounds integers directly to 24 significant bits,
+including signed values near the 64-bit limits.
+
 JSON Schema validation runs on the serialized JSON document. Dates become
 ISO strings, and custom `toJSON()` methods run once during encoding. The
 decoder checks the same schema and references before calling your parser.
