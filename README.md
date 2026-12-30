@@ -2,7 +2,7 @@
 
 Give each Kafka record a schema ID so consumers can look up the schema its producer used. The registry handles Avro, JSON Schema and Protobuf over HTTP. The TypeScript client reads and writes records in the Confluent wire format.
 
-Node.js 22.15+ · [`schema-registry-kafka` on npm](https://www.npmjs.com/package/schema-registry-kafka) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Serialization and integration guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`schema-registry-kafka` on npm](https://www.npmjs.com/package/schema-registry-kafka) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Serialization and integration guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="start"></a>
 
@@ -58,5 +58,11 @@ With a Kafka broker on `localhost:9092`, start the registry with a replication f
 ```sh
 npx schema-registry-kafka --bootstrap-servers localhost:9092 --replication-factor 1
 ```
+
+## Command line
+
+Use `npx schema-registry-kafka --help` for options and `npx schema-registry-kafka --version` to check the installed version.
+
+Use `--storage memory` for a disposable registry and the Kafka storage settings for a shared history. The [schema evolution example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/evolving-orders.md) follows records written with two schema versions through a restart.
 
 [Server configuration](docs/server.md) · [Debezium](docs/debezium.md) · [Tableflow](docs/tableflow.md)
