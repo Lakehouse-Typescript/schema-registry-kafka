@@ -1,5 +1,7 @@
 # Tableflow
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
 Set the materializer's registry URL to the address reachable from Tableflow.
 
 ```ts

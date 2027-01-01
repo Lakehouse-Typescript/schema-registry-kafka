@@ -1,6 +1,8 @@
 # Kafka Schema Registry — Serialization and integration guide
 
-[Project and setup](../README.md)
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md)
+
+[Cache schemas and decode records](#cache-schemas-and-decode-records) · [Pin a reader or writer version](#pin-a-reader-or-writer-version) · [Store schemas in Kafka](#store-schemas-in-kafka) · [API and integrations](#api-and-integrations) · [Validate application values](#validate-application-values) · [Handle errors](#handle-errors) · [Resource cleanup](#resource-cleanup) · [Development](#development)
 
 ## Cache schemas and decode records
 

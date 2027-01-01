@@ -1,5 +1,9 @@
 # Schema Registry
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](usage.md)
+
+[Features](#features) · [Requirements](#requirements) · [Build and run](#build-and-run) · [Use the client](#use-the-client) · [Development](#development) · [License](#license)
+
 Schema Registry Kafka provides a REST server, durable Kafka storage, and a typed HTTP client.
 
 ## Features

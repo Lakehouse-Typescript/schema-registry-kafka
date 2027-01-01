@@ -57,6 +57,7 @@
     "schema-registry-kafka": "./dist/schema-registry/bin/schema-registry.js"
   },
   "scripts": {
+    "cli": "node dist/schema-registry/bin/schema-registry.js",
     "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test --test-concurrency=4 \"test/**/*.test.mjs\"",

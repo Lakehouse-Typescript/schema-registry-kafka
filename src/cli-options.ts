@@ -10,7 +10,7 @@ Options
   --topic <name>                Kafka registry topic
   --replication-factor <n>      Topic replication factor (default 3)
   -h, --help                    Show this help
-  --version                     Print the package version
+  --version                     Print the installed version
 
 Environment variables beginning with SCHEMA_REGISTRY_ configure authentication,
 TLS and Kafka connections. Command line options take precedence.

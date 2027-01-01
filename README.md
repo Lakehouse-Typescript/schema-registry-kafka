@@ -8,7 +8,7 @@ Node.js 22.15+ · [`schema-registry-kafka` on npm](https://www.npmjs.com/package
 
 ## Quick start
 
-Start with an in-memory registry in a new directory. You can switch to Kafka storage when you want schema versions to survive restarts.
+Start an in-memory registry and list its subjects over HTTP. Use a fresh directory for this example. You can switch to Kafka storage when you want schema versions to survive restarts.
 
 ```sh
 npm install schema-registry-kafka
@@ -61,7 +61,7 @@ npx schema-registry-kafka --bootstrap-servers localhost:9092 --replication-facto
 
 ## Command line
 
-Use `npx schema-registry-kafka --help` for options and `npx schema-registry-kafka --version` to check the installed version.
+Run `npx schema-registry-kafka --help` to see available options. Run `npx schema-registry-kafka --version` to check the installed version.
 
 Use `--storage memory` for a disposable registry and the Kafka storage settings for a shared history. The [schema evolution example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/evolving-orders.md) follows records written with two schema versions through a restart.
 
@@ -69,7 +69,18 @@ Use `--storage memory` for a disposable registry and the Kafka storage settings 
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `schema-registry-kafka` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `schema-registry-kafka`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `schema-registry-kafka` from that project.
 
 ```sh
 npm install
