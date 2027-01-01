@@ -63,7 +63,7 @@ export type {
 export { AvroSchemaProvider, schemaFingerprint } from './schema/avro.js';
 export { JsonSchemaProvider } from './schema/json-schema.js';
 export { ProtobufSchemaProvider } from './schema/protobuf.js';
-export type { ParsedSchema, SchemaLocation, SchemaProvider } from './schema/provider.js';
+export type { ParsedSchema, ResolvedSchemaReference, SchemaLocation, SchemaProvider } from './schema/provider.js';
 export type { LogicalEnumValue, LogicalField, LogicalRule, LogicalSchema, LogicalType, LogicalTypeName } from './schema/logical.js';
 export { logicalSchemaToDdl } from './schema/logical.js';
 export { computeSchemaProvenance } from './schema/provenance.js';
@@ -71,7 +71,12 @@ export type { ProvenanceSchemaVersion } from './schema/provenance.js';
 export { SchemaRegistryService } from './service/registry-service.js';
 export type {
   CompatibilityCheckOptions,
+  DeleteSubjectOptions,
+  DeleteVersionOptions,
+  GetConfigOptions,
+  RegistrySchemaLookupOptions,
   RegistryServiceOptions,
+  RegistryVersionOptions,
   SchemaRegistryServerMetadataOptions,
 } from './service/registry-service.js';
 export { InMemoryRegistryStore } from './storage/store.js';

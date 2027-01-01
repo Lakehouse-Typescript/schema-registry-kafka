@@ -211,7 +211,8 @@ export function decodeJsonDatum(source: string, bytes: Uint8Array, references: R
   return parseJsonDatum(source, new TextDecoder('utf-8', { fatal: true }).decode(bytes), references);
 }
 
-type RegistryAccess = Pick<SchemaRegistryClient, 'registerSchema' | 'getSchemaById' | 'getVersion'>;
+/** Registry operations needed to encode and decode records with schema references. */
+export type RegistryAccess = Pick<SchemaRegistryClient, 'registerSchema' | 'getSchemaById' | 'getVersion'>;
 interface LoadedSchema {
   readonly type: SchemaType;
   readonly source: string;

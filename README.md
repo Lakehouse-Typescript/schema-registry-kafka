@@ -2,7 +2,7 @@
 
 Give each Kafka record a schema ID so consumers can look up the schema its producer used. The registry handles Avro, JSON Schema and Protobuf over HTTP. The TypeScript client reads and writes records in the Confluent wire format.
 
-Node.js 22.15+ · [`schema-registry-kafka` on npm](https://www.npmjs.com/package/schema-registry-kafka) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Serialization and integration guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`schema-registry-kafka` on npm](https://www.npmjs.com/package/schema-registry-kafka) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/FEATURES.md) · [Serialization and integration guide](docs/usage.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="start"></a>
 
@@ -66,3 +66,15 @@ Use `npx schema-registry-kafka --help` for options and `npx schema-registry-kafk
 Use `--storage memory` for a disposable registry and the Kafka storage settings for a shared history. The [schema evolution example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/evolving-orders.md) follows records written with two schema versions through a restart.
 
 [Server configuration](docs/server.md) · [Debezium](docs/debezium.md) · [Tableflow](docs/tableflow.md)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `schema-registry-kafka` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/schema-registry-kafka" --version
+```
