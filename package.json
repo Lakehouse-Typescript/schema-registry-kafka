@@ -1,6 +1,6 @@
 {
   "name": "schema-registry-kafka",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Run a Kafka-backed schema registry and serialize Avro, JSON Schema, and Protobuf records in TypeScript.",
   "type": "module",
   "license": "Apache-2.0",
